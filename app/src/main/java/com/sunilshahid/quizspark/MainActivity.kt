@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
             var admin by remember { mutableStateOf<AdminUser?>(null) }
             var inAdminMode by remember { mutableStateOf(false) }
 
+            // In-app updater state
             var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
             var downloadingUpdate by remember { mutableStateOf(false) }
             var downloadProgress by remember { mutableFloatStateOf(0f) }
@@ -113,6 +114,7 @@ class MainActivity : ComponentActivity() {
                         StudentShell(
                             api = api,
                             learner = learner!!,
+                            admin = admin,
                             darkMode = darkMode,
                             onToggleDark = {
                                 darkMode = !darkMode
@@ -125,10 +127,11 @@ class MainActivity : ComponentActivity() {
                             onOpenAdmin = {
                                 if (admin != null) {
                                     inAdminMode = true
-                                } else {
-                                    api.setLearnerToken("")
-                                    learner = null
                                 }
+                            },
+                            onAdminAuthenticated = { adm ->
+                                admin = adm
+                                inAdminMode = true
                             }
                         )
                     }

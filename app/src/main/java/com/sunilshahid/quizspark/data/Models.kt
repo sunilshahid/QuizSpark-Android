@@ -71,6 +71,14 @@ data class ChapterStat(
     val accuracy: Int
 )
 
+data class WeakTopicStat(
+    val chapter: String,
+    val topic: String,
+    val attempted: Int,
+    val wrongCount: Int,
+    val accuracy: Int
+)
+
 data class ProgressData(
     val totalAnswered: Int,
     val totalCorrect: Int,
@@ -78,7 +86,9 @@ data class ProgressData(
     val accuracy: Int,
     val currentStreak: Int,
     val bestStreak: Int,
-    val chapters: List<ChapterStat>
+    val testsCompleted: Int = 0,
+    val chapters: List<ChapterStat> = emptyList(),
+    val weakTopics: List<WeakTopicStat> = emptyList()
 )
 
 data class AiModelItem(

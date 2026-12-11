@@ -299,25 +299,43 @@ class QuizSparkApi(private val context: Context) {
 
     suspend fun getLearnerProgress(): ProgressData {
         val res = requestJson("/learners/progress")
-        val ov = res.optJSONObject("overview") ?: JSONObject()
+        val ov = res.optJSONObject("summary") ?: res.optJSONObject("overview") ?: JSONObject()
         val chArr = res.optJSONArray("chapters") ?: JSONArray()
         val chapters = List(chArr.length()) { i ->
             val c = chArr.getJSONObject(i)
+            val attempted = c.optInt("attempted", c.optInt("total", 0))
+            val right = c.optInt("right_count", c.optInt("correct", 0))
             ChapterStat(
                 chapter = c.optString("chapter", "General"),
-                total = c.optInt("total", 0),
-                correct = c.optInt("correct", 0),
-                accuracy = c.optInt("accuracy", 0)
+                total = attempted,
+                correct = right,
+                accuracy = c.optInt("accuracy", if (attempted > 0) (right * 100) / attempted else 0)
             )
         }
+        val weakArr = res.optJSONArray("needs_improvement") ?: JSONArray()
+        val weakTopics = List(weakArr.length()) { i ->
+            val w = weakArr.getJSONObject(i)
+            WeakTopicStat(
+                chapter = w.optString("chapter", "General"),
+                topic = w.optString("unit_topic", ""),
+                attempted = w.optInt("attempted", 0),
+                wrongCount = w.optInt("wrong_count", 0),
+                accuracy = w.optInt("accuracy", 0)
+            )
+        }
+        val totalAttempted = ov.optInt("total_attempted", ov.optInt("total_answered", 0))
+        val totalRight = ov.optInt("total_right", ov.optInt("total_correct", 0))
+        val totalWrong = ov.optInt("total_wrong", ov.optInt("wrong_count", (totalAttempted - totalRight).coerceAtLeast(0)))
         return ProgressData(
-            totalAnswered = ov.optInt("total_answered", 0),
-            totalCorrect = ov.optInt("total_correct", 0),
-            wrongCount = ov.optInt("wrong_count", 0),
-            accuracy = ov.optInt("accuracy", 0),
+            totalAnswered = totalAttempted,
+            totalCorrect = totalRight,
+            wrongCount = totalWrong,
+            accuracy = ov.optInt("accuracy", if (totalAttempted > 0) (totalRight * 100) / totalAttempted else 0),
             currentStreak = ov.optInt("current_streak", 0),
             bestStreak = ov.optInt("best_streak", 0),
-            chapters = chapters
+            testsCompleted = ov.optInt("tests_completed", 0),
+            chapters = chapters,
+            weakTopics = weakTopics
         )
     }
 
