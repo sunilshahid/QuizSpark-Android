@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "541121057570",
+    "project_id": "project-6d6aac0b-2b5a-4086-9e1",
+    "storage_bucket": "project-6d6aac0b-2b5a-4086-9e1.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:541121057570:android:8588dce2287be9be348b7b",
+        "android_client_info": {
+          "package_name": "com.sunilshahid.quizspark"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBdIZxhTnJDU9LGN5g_OjOugn4vQE3X1Yg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

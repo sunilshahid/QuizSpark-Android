@@ -1,0 +1,568 @@
+package com.sunilshahid.quizspark.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+class QuizSparkApi(private val context: Context) {
+
+    companion object {
+        private const val BASE_URL = "https://quiz.sunils.me/api"
+        private const val PREFS = "quizspark_prefs"
+        private const val KEY_LEARNER_TOKEN = "learner_token"
+        private const val KEY_ADMIN_TOKEN = "admin_token"
+        private const val KEY_DARK_MODE = "dark_mode"
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    fun getLearnerToken(): String = prefs.getString(KEY_LEARNER_TOKEN, "") ?: ""
+    fun setLearnerToken(token: String) = prefs.edit().putString(KEY_LEARNER_TOKEN, token).apply()
+
+    fun getAdminToken(): String = prefs.getString(KEY_ADMIN_TOKEN, "") ?: ""
+    fun setAdminToken(token: String) = prefs.edit().putString(KEY_ADMIN_TOKEN, token).apply()
+
+    fun isDarkMode(): Boolean = prefs.getBoolean(KEY_DARK_MODE, false)
+    fun setDarkMode(enabled: Boolean) = prefs.edit().putBoolean(KEY_DARK_MODE, enabled).apply()
+
+    fun syncCurrentFcmTokens() {
+        FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+            if (token.isNullOrBlank()) return@addOnSuccessListener
+            Thread {
+                if (getLearnerToken().isNotBlank()) runCatching { registerLearnerFcmTokenSync(token) }
+                if (getAdminToken().isNotBlank()) runCatching { registerAdminFcmTokenSync(token) }
+            }.start()
+        }
+    }
+
+    private suspend fun requestJson(
+        path: String,
+        method: String = "GET",
+        body: JSONObject? = null
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val builder = Request.Builder().url("$BASE_URL$path")
+        val lToken = getLearnerToken()
+        if (lToken.isNotBlank()) builder.addHeader("x-learner-token", lToken)
+        val aToken = getAdminToken()
+        if (aToken.isNotBlank()) builder.addHeader("Authorization", "Bearer $aToken")
+
+        val reqBody = body?.toString()?.toRequestBody(jsonMedia)
+        when (method) {
+            "POST" -> builder.post(reqBody ?: "{}".toRequestBody(jsonMedia))
+            "PATCH" -> builder.patch(reqBody ?: "{}".toRequestBody(jsonMedia))
+            "PUT" -> builder.put(reqBody ?: "{}".toRequestBody(jsonMedia))
+            "DELETE" -> if (reqBody != null) builder.delete(reqBody) else builder.delete()
+            else -> builder.get()
+        }
+
+        client.newCall(builder.build()).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+            if (!res.isSuccessful) {
+                throw IllegalStateException(json.optString("error", "Request failed (${res.code})"))
+            }
+            json
+        }
+    }
+
+    // --- Learners & Auth ---
+
+    suspend fun createLearner(
+        name: String,
+        username: String,
+        password: String,
+        age: Int,
+        gender: String
+    ): Learner {
+        val res = requestJson(
+            "/learners",
+            "POST",
+            JSONObject()
+                .put("name", name)
+                .put("username", username)
+                .put("password", password)
+                .put("age", age)
+                .put("gender", gender)
+        )
+        val l = parseLearner(res.getJSONObject("learner"))
+        setLearnerToken(l.sessionToken)
+        syncCurrentFcmTokens()
+        return l
+    }
+
+    suspend fun loginLearner(username: String, password: String): Learner {
+        val res = requestJson(
+            "/learners/login",
+            "POST",
+            JSONObject().put("username", username).put("password", password)
+        )
+        val l = parseLearner(res.getJSONObject("learner"))
+        setLearnerToken(l.sessionToken)
+        syncCurrentFcmTokens()
+        return l
+    }
+
+    suspend fun getCurrentLearner(): Learner {
+        val res = requestJson("/learners/me")
+        return parseLearner(res.getJSONObject("learner"))
+    }
+
+    suspend fun submitSupportRequest(username: String, type: String, message: String): String {
+        val res = requestJson(
+            "/learners/requests",
+            "POST",
+            JSONObject()
+                .put("username", username)
+                .put("request_type", type)
+                .put("message", message)
+        )
+        return res.optString("info", "Request sent to Admin.")
+    }
+
+    suspend fun registerLearnerFcmToken(fcmToken: String) = withContext(Dispatchers.IO) {
+        registerLearnerFcmTokenSync(fcmToken)
+    }
+
+    private fun registerLearnerFcmTokenSync(fcmToken: String) {
+        val lToken = getLearnerToken()
+        if (lToken.isBlank()) return
+        val req = Request.Builder()
+            .url("$BASE_URL/learners/fcm-token")
+            .addHeader("x-learner-token", lToken)
+            .post(JSONObject().put("token", fcmToken).toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().close()
+    }
+
+    // --- Admin Auth & FCM ---
+
+    suspend fun adminLogin(email: String, password: String): AdminUser {
+        val res = requestJson(
+            "/auth/login",
+            "POST",
+            JSONObject().put("email", email).put("password", password)
+        )
+        setAdminToken(res.getString("token"))
+        syncCurrentFcmTokens()
+        return parseAdmin(res.getJSONObject("admin"))
+    }
+
+    suspend fun getAdminMe(): AdminUser {
+        val res = requestJson("/auth/me")
+        return parseAdmin(res.getJSONObject("admin"))
+    }
+
+    suspend fun adminLogout() {
+        runCatching { requestJson("/auth/fcm-token", "DELETE") }
+        setAdminToken("")
+    }
+
+    suspend fun registerAdminFcmToken(fcmToken: String) = withContext(Dispatchers.IO) {
+        registerAdminFcmTokenSync(fcmToken)
+    }
+
+    private fun registerAdminFcmTokenSync(fcmToken: String) {
+        val aToken = getAdminToken()
+        if (aToken.isBlank()) return
+        val req = Request.Builder()
+            .url("$BASE_URL/auth/fcm-token")
+            .addHeader("Authorization", "Bearer $aToken")
+            .post(JSONObject().put("token", fcmToken).toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().close()
+    }
+
+    // --- Student Practice, Tests & Progress ---
+
+    suspend fun getMeta(): MetaData {
+        val res = requestJson("/mcqs/meta")
+        return MetaData(
+            books = parseNameList(res.optJSONArray("books")),
+            units = parseNameList(res.optJSONArray("units")),
+            chapters = parseNameList(res.optJSONArray("chapters")),
+            topics = parseNameList(res.optJSONArray("topics")),
+            tags = parseNameList(res.optJSONArray("tags")).ifEmpty {
+                listOf("Past Paper", "General", "Book Question")
+            }
+        )
+    }
+
+    suspend fun getPracticeMcqs(
+        book: String,
+        unit: String,
+        chapter: String,
+        topic: String,
+        tag: String,
+        limit: Int
+    ): List<McqItem> {
+        val qs = buildString {
+            append("limit=$limit")
+            if (book.isNotBlank() && book != "ALL") append("&book=${Uri.encode(book)}")
+            if (unit.isNotBlank() && unit != "ALL") append("&unit=${Uri.encode(unit)}")
+            if (chapter.isNotBlank() && chapter != "ALL") append("&chapter=${Uri.encode(chapter)}")
+            if (topic.isNotBlank() && topic != "ALL") append("&unit_topic=${Uri.encode(topic)}")
+            if (tag.isNotBlank() && tag != "ALL") append("&tag=${Uri.encode(tag)}")
+        }
+        val res = requestJson("/mcqs/practice?$qs")
+        return parseMcqs(res.optJSONArray("mcqs"))
+    }
+
+    suspend fun submitPracticeAnswer(mcqId: Int, selectedOption: String): Pair<Boolean, Int> {
+        val res = requestJson(
+            "/mcqs/practice/answer",
+            "POST",
+            JSONObject().put("mcq_id", mcqId).put("selected_option", selectedOption)
+        )
+        return res.optBoolean("is_correct", false) to res.optInt("current_streak", 0)
+    }
+
+    suspend fun getPublishedTests(): List<PublishedTest> {
+        val res = requestJson("/tests/published")
+        val arr = res.optJSONArray("tests") ?: JSONArray()
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            PublishedTest(
+                id = o.getInt("id"),
+                title = o.optString("title"),
+                description = o.optString("description"),
+                book = o.optString("book", "ALL"),
+                unit = o.optString("unit", "ALL"),
+                chapter = o.optString("chapter", "ALL"),
+                unitTopic = o.optString("unit_topic", "ALL"),
+                questionCount = o.optInt("question_count", 0),
+                timeLimitMin = o.optInt("time_limit_min", 0),
+                isActive = o.optBoolean("is_active", true),
+                attempted = o.optBoolean("attempted", false),
+                score = o.optInt("score", 0),
+                total = o.optInt("total", 0),
+            )
+        }
+    }
+
+    suspend fun startPublishedTest(testId: Int): Triple<Int, Int, List<McqItem>> {
+        val res = requestJson("/tests/published/$testId/start", "POST")
+        val sessionId = res.getJSONObject("session").getInt("id")
+        val timeLimit = res.optJSONObject("test")?.optInt("time_limit_min", 0) ?: 0
+        val mcqs = parseMcqs(res.optJSONArray("mcqs"))
+        return Triple(sessionId, timeLimit, mcqs)
+    }
+
+    suspend fun startSelfTest(
+        book: String,
+        unit: String,
+        chapter: String,
+        topic: String,
+        tag: String,
+        limit: Int
+    ): Pair<Int, List<McqItem>> {
+        val body = JSONObject().put("limit", limit)
+        if (book.isNotBlank() && book != "ALL") body.put("book", book)
+        if (unit.isNotBlank() && unit != "ALL") body.put("unit", unit)
+        if (chapter.isNotBlank() && chapter != "ALL") body.put("chapter", chapter)
+        if (topic.isNotBlank() && topic != "ALL") body.put("unit_topic", topic)
+        if (tag.isNotBlank() && tag != "ALL") body.put("tag", tag)
+
+        val res = requestJson("/tests/start", "POST", body)
+        val sessionId = res.getJSONObject("session").getInt("id")
+        val mcqs = parseMcqs(res.optJSONArray("mcqs"))
+        return sessionId to mcqs
+    }
+
+    suspend fun submitTest(sessionId: Int, answers: Map<Int, String>): Pair<Int, Int> {
+        val arr = JSONArray()
+        answers.forEach { (mcqId, opt) ->
+            arr.put(JSONObject().put("mcq_id", mcqId).put("selected_option", opt))
+        }
+        val res = requestJson("/tests/$sessionId/submit", "POST", JSONObject().put("answers", arr))
+        val s = res.optJSONObject("summary") ?: JSONObject()
+        return s.optInt("correct_count", 0) to s.optInt("total_questions", answers.size)
+    }
+
+    suspend fun getLearnerProgress(): ProgressData {
+        val res = requestJson("/learners/progress")
+        val ov = res.optJSONObject("overview") ?: JSONObject()
+        val chArr = res.optJSONArray("chapters") ?: JSONArray()
+        val chapters = List(chArr.length()) { i ->
+            val c = chArr.getJSONObject(i)
+            ChapterStat(
+                chapter = c.optString("chapter", "General"),
+                total = c.optInt("total", 0),
+                correct = c.optInt("correct", 0),
+                accuracy = c.optInt("accuracy", 0)
+            )
+        }
+        return ProgressData(
+            totalAnswered = ov.optInt("total_answered", 0),
+            totalCorrect = ov.optInt("total_correct", 0),
+            wrongCount = ov.optInt("wrong_count", 0),
+            accuracy = ov.optInt("accuracy", 0),
+            currentStreak = ov.optInt("current_streak", 0),
+            bestStreak = ov.optInt("best_streak", 0),
+            chapters = chapters
+        )
+    }
+
+    // --- Admin AI, Requests & Tests ---
+
+    suspend fun getAiStatus(): Pair<Boolean, List<AiModelItem>> {
+        val res = requestJson("/ai/status")
+        val configured = res.optBoolean("configured", false)
+        val arr = res.optJSONArray("models") ?: JSONArray()
+        val models = List(arr.length()) { i ->
+            val m = arr.getJSONObject(i)
+            AiModelItem(
+                id = m.optInt("id", i),
+                modelId = m.getString("model_id"),
+                displayName = m.optString("display_name", m.getString("model_id")),
+                isDefault = m.optBoolean("is_default", false)
+            )
+        }
+        return configured to models
+    }
+
+    suspend fun addAiModel(modelId: String, displayName: String): AiModelItem {
+        val res = requestJson(
+            "/ai/models",
+            "POST",
+            JSONObject().put("model_id", modelId).put("display_name", displayName)
+        )
+        val m = res.getJSONObject("model")
+        return AiModelItem(
+            id = m.optInt("id", 0),
+            modelId = m.getString("model_id"),
+            displayName = m.optString("display_name", m.getString("model_id")),
+            isDefault = m.optBoolean("is_default", false)
+        )
+    }
+
+    suspend fun deleteAiModel(id: Int) {
+        requestJson("/ai/models/$id", "DELETE")
+    }
+
+    suspend fun sendAiChat(
+        model: String,
+        mode: String,
+        message: String,
+        history: List<AiChatMessage>,
+        fileUris: List<Uri>
+    ): Pair<String, List<McqItem>> = withContext(Dispatchers.IO) {
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("model", model)
+            .addFormDataPart("mode", mode)
+            .addFormDataPart("message", message)
+
+        val histArr = JSONArray()
+        history.takeLast(12).forEach {
+            histArr.put(JSONObject().put("role", it.role).put("text", it.text))
+        }
+        multipart.addFormDataPart("history", histArr.toString())
+
+        fileUris.take(5).forEach { uri ->
+            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val name = queryFileName(uri) ?: "attachment"
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: ByteArray(0)
+            if (bytes.isNotEmpty()) {
+                multipart.addFormDataPart(
+                    "files",
+                    name,
+                    bytes.toRequestBody(mime.toMediaType())
+                )
+            }
+        }
+
+        val req = Request.Builder()
+            .url("$BASE_URL/ai/chat")
+            .addHeader("Authorization", "Bearer ${getAdminToken()}")
+            .post(multipart.build())
+            .build()
+
+        client.newCall(req).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+            if (!res.isSuccessful) {
+                throw IllegalStateException(json.optString("error", "AI request failed (${res.code})"))
+            }
+            val reply = json.optString("reply", "")
+            val mcqs = parseMcqs(json.optJSONArray("mcqs"))
+            reply to mcqs
+        }
+    }
+
+    suspend fun bulkSaveMcqs(
+        items: List<McqItem>,
+        book: String,
+        unit: String,
+        chapter: String,
+        topic: String,
+        status: String
+    ): Int {
+        val arr = JSONArray()
+        items.forEach { m ->
+            arr.put(
+                JSONObject()
+                    .put("book", book)
+                    .put("unit", unit)
+                    .put("chapter", chapter.ifBlank { m.chapter })
+                    .put("unit_topic", topic.ifBlank { m.unitTopic })
+                    .put("question_text", m.questionText)
+                    .put("option_a", m.optionA)
+                    .put("option_b", m.optionB)
+                    .put("option_c", m.optionC)
+                    .put("option_d", m.optionD)
+                    .put("correct_option", m.correctOption)
+                    .put("explanation", m.explanation)
+                    .put("tags", JSONArray(m.tags.ifEmpty { listOf("General") }))
+            )
+        }
+        val res = requestJson(
+            "/mcqs/bulk-save",
+            "POST",
+            JSONObject().put("items", arr).put("status", status)
+        )
+        return res.optInt("insertedCount", items.size)
+    }
+
+    suspend fun getAdminRequests(): List<SupportRequestItem> {
+        val res = requestJson("/admin/requests")
+        val arr = res.optJSONArray("requests") ?: JSONArray()
+        return List(arr.length()) { i ->
+            val r = arr.getJSONObject(i)
+            SupportRequestItem(
+                id = r.getInt("id"),
+                username = r.optString("username"),
+                learnerName = r.optString("learner_name"),
+                requestType = r.optString("request_type", "password_reset"),
+                message = r.optString("message"),
+                status = r.optString("status", "pending"),
+                adminNote = r.optString("admin_note"),
+                createdAt = r.optString("created_at")
+            )
+        }
+    }
+
+    suspend fun resetPasswordFromRequest(reqId: Int, newPassword: String) {
+        requestJson(
+            "/admin/requests/$reqId/reset-password",
+            "POST",
+            JSONObject().put("new_password", newPassword)
+        )
+    }
+
+    suspend fun resolveAdminRequest(reqId: Int, note: String = "") {
+        requestJson(
+            "/admin/requests/$reqId",
+            "PATCH",
+            JSONObject().put("admin_note", note)
+        )
+    }
+
+    suspend fun getAdminPublishedTests(): List<PublishedTest> {
+        val res = requestJson("/tests/admin/published")
+        val arr = res.optJSONArray("tests") ?: JSONArray()
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            PublishedTest(
+                id = o.getInt("id"),
+                title = o.optString("title"),
+                description = o.optString("description"),
+                book = o.optString("book", "ALL"),
+                unit = o.optString("unit", "ALL"),
+                chapter = o.optString("chapter", "ALL"),
+                unitTopic = o.optString("unit_topic", "ALL"),
+                questionCount = o.optInt("question_count", 0),
+                timeLimitMin = o.optInt("time_limit_min", 0),
+                isActive = o.optBoolean("is_active", true),
+            )
+        }
+    }
+
+    suspend fun togglePublishedTest(id: Int, isActive: Boolean) {
+        requestJson("/tests/admin/published/$id", "PATCH", JSONObject().put("is_active", isActive))
+    }
+
+    suspend fun deletePublishedTest(id: Int) {
+        requestJson("/tests/admin/published/$id", "DELETE")
+    }
+
+    private fun queryFileName(uri: Uri): String? {
+        return context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }
+
+    private fun parseNameList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { i ->
+            val item = arr.get(i)
+            if (item is JSONObject) item.optString("name") else item.toString()
+        }.filter { it.isNotBlank() }
+    }
+
+    private fun parseLearner(o: JSONObject): Learner = Learner(
+        id = o.optInt("id", 0),
+        name = o.optString("name", "Student"),
+        username = o.optString("username", ""),
+        age = o.optInt("age", 18),
+        gender = o.optString("gender", ""),
+        sessionToken = o.optString("session_token", ""),
+        currentStreak = o.optInt("current_streak", 0),
+        bestStreak = o.optInt("best_streak", 0)
+    )
+
+    private fun parseAdmin(o: JSONObject): AdminUser = AdminUser(
+        id = o.optInt("id", 0),
+        name = o.optString("name", "Admin"),
+        email = o.optString("email", ""),
+        isSuperAdmin = o.optBoolean("is_super_admin", false),
+        canUpload = o.optBoolean("can_upload", false),
+        canManageBank = o.optBoolean("can_manage_bank", false),
+        canCreateTests = o.optBoolean("can_create_tests", false),
+        canViewTestResults = o.optBoolean("can_view_test_results", false),
+        canViewData = o.optBoolean("can_view_data", false),
+        canCreateAdmin = o.optBoolean("can_create_admin", false)
+    )
+
+    private fun parseMcqs(arr: JSONArray?): List<McqItem> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            val tagsArr = o.optJSONArray("tags") ?: JSONArray()
+            McqItem(
+                id = o.optInt("id", 0),
+                book = o.optString("book", ""),
+                unit = o.optString("unit", ""),
+                chapter = o.optString("chapter", ""),
+                unitTopic = o.optString("unit_topic", ""),
+                questionText = o.optString("question_text", ""),
+                optionA = o.optString("option_a", ""),
+                optionB = o.optString("option_b", ""),
+                optionC = o.optString("option_c", ""),
+                optionD = o.optString("option_d", ""),
+                correctOption = o.optString("correct_option", ""),
+                explanation = o.optString("explanation", ""),
+                tags = List(tagsArr.length()) { j -> tagsArr.optString(j) }
+            )
+        }
+    }
+}
