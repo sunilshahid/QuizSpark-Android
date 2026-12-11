@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
@@ -213,27 +214,28 @@ fun McqCardView(
                 "D" to mcq.optionD
             ).filter { it.second.isNotBlank() }
 
+            val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
             options.forEach { (letter, optText) ->
                 val isSelected = selectedOption.equals(letter, ignoreCase = true)
                 val isCorrectChoice = result != null && result.correctOption.equals(letter, ignoreCase = true)
                 val isWrongSelection = result != null && isSelected && !result.isCorrect
 
                 val containerColor = when {
-                    isCorrectChoice -> Color(0xFFDCFCE7)
-                    isWrongSelection -> Color(0xFFFFE4E6)
+                    isCorrectChoice -> if (isDark) Color(0xFF064E3B).copy(alpha = 0.55f) else Color(0xFFDCFCE7)
+                    isWrongSelection -> if (isDark) Color(0xFF881337).copy(alpha = 0.55f) else Color(0xFFFFE4E6)
                     result != null -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                     isSelected -> MaterialTheme.colorScheme.primaryContainer
                     else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                 }
                 val borderColor = when {
-                    isCorrectChoice -> Color(0xFF10B981)
-                    isWrongSelection -> Color(0xFFF43F5E)
+                    isCorrectChoice -> if (isDark) Color(0xFF34D399) else Color(0xFF10B981)
+                    isWrongSelection -> if (isDark) Color(0xFFFB7185) else Color(0xFFF43F5E)
                     isSelected -> MaterialTheme.colorScheme.primary
                     else -> Color.Transparent
                 }
                 val contentColor = when {
-                    isCorrectChoice -> Color(0xFF064E3B)
-                    isWrongSelection -> Color(0xFF881337)
+                    isCorrectChoice -> if (isDark) Color(0xFFECFDF5) else Color(0xFF064E3B)
+                    isWrongSelection -> if (isDark) Color(0xFFFFE4E6) else Color(0xFF881337)
                     isSelected -> MaterialTheme.colorScheme.onPrimaryContainer
                     else -> MaterialTheme.colorScheme.onSurface
                 }
@@ -493,22 +495,25 @@ fun ScorecardScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (results.wrongCount > 0) {
+                        val qWord = if (results.wrongCount == 1) "Question" else "Questions"
                         Button(
                             onClick = onRetryMissed,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(50.dp),
+                                .heightIn(min = 52.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
                             Icon(Icons.Rounded.Replay, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = if (isPublishedTest)
-                                    "Practice ${results.wrongCount} Missed Questions (Unscored)"
+                                    "Practice ${results.wrongCount} Missed $qWord"
                                 else
-                                    "Retry ${results.wrongCount} Missed Questions",
-                                fontWeight = FontWeight.Bold
+                                    "Retry ${results.wrongCount} Missed $qWord",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2
                             )
                         }
                     }
@@ -541,7 +546,8 @@ fun ScorecardScreen(
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(ch.chapter, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                                         Text("${ch.right}/${ch.total} (${ch.accuracy}%)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)

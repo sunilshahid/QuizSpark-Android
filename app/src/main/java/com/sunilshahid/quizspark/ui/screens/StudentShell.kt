@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -539,18 +540,6 @@ fun StudentShell(
                     }
                 },
                 actions = {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Text(
-                            text = "🔥 $streak",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
-                    }
                     IconButton(onClick = onToggleDark) {
                         Icon(if (darkMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode, contentDescription = "Theme")
                     }
@@ -1034,6 +1023,7 @@ private fun AssignedTestsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FiltersStepScreen(
     mode: String,
@@ -1122,31 +1112,22 @@ private fun FiltersStepScreen(
                 }
 
                 Text("Tags", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    FilterChip(
+                        selected = selectedTags.isEmpty(),
+                        onClick = onClearTags,
+                        label = { Text("All Tags", maxLines = 1) }
+                    )
+                    meta.tags.forEach { t ->
                         FilterChip(
-                            selected = selectedTags.isEmpty(),
-                            onClick = onClearTags,
-                            label = { Text("All Tags") }
+                            selected = selectedTags.contains(t),
+                            onClick = { onToggleTag(t) },
+                            label = { Text(t, maxLines = 1) }
                         )
-                        meta.tags.take(2).forEach { t ->
-                            FilterChip(
-                                selected = selectedTags.contains(t),
-                                onClick = { onToggleTag(t) },
-                                label = { Text(t) }
-                            )
-                        }
-                    }
-                    if (meta.tags.size > 2) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            meta.tags.drop(2).take(3).forEach { t ->
-                                FilterChip(
-                                    selected = selectedTags.contains(t),
-                                    onClick = { onToggleTag(t) },
-                                    label = { Text(t) }
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -1442,12 +1423,21 @@ private fun ProgressTab(
                             Text("${p.accuracy}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onPrimaryContainer)
                         }
                         Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), shape = RoundedCornerShape(14.dp)) {
-                            Text(
-                                text = "Best Streak: 🔥 ${p.bestStreak}",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text(
+                                    text = "Best: 🔥 ${p.bestStreak}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Current: ${p.currentStreak}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                     LinearWavyProgressIndicator(
@@ -1474,9 +1464,11 @@ private fun ProgressTab(
                 Text("Needs Improvement", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
             }
             items(p.weakTopics) { w ->
+                val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = Color(0xFFFEF3C7).copy(alpha = 0.85f),
+                    color = if (isDark) Color(0xFF78350F).copy(alpha = 0.35f) else Color(0xFFFEF3C7),
+                    border = BorderStroke(1.dp, if (isDark) Color(0xFFF59E0B).copy(alpha = 0.45f) else Color(0xFFFDE68A)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1485,15 +1477,15 @@ private fun ProgressTab(
                                 text = "${w.accuracy}% accuracy · ${w.wrongCount} missed",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = Color(0xFFE11D48)
+                                color = if (isDark) Color(0xFFFDA4AF) else Color(0xFFE11D48)
                             )
                             Text(
                                 text = w.topic.takeIf { it.isNotBlank() && it != "General" } ?: w.chapter,
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.titleSmall,
-                                color = Color(0xFF0F172A)
+                                color = MaterialTheme.colorScheme.onSurface
                             )
-                            Text(w.chapter, style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
+                            Text(w.chapter, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Button(
                             onClick = { onPracticeTopic(w.chapter, w.topic) },
@@ -1591,17 +1583,36 @@ private fun ProgressTab(
             }
         } else {
             items(filteredAttempts.take(40)) { a ->
+                val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                val cardBg = when {
+                    a.isCorrect && isDark -> Color(0xFF064E3B).copy(alpha = 0.35f)
+                    a.isCorrect -> Color(0xFFECFDF5)
+                    isDark -> Color(0xFF881337).copy(alpha = 0.35f)
+                    else -> Color(0xFFFFF1F2)
+                }
+                val cardBorder = when {
+                    a.isCorrect && isDark -> Color(0xFF10B981).copy(alpha = 0.45f)
+                    a.isCorrect -> Color(0xFFA7F3D0)
+                    isDark -> Color(0xFFF43F5E).copy(alpha = 0.45f)
+                    else -> Color(0xFFFECDD3)
+                }
+                val badgeColor = when {
+                    a.isCorrect && isDark -> Color(0xFF34D399)
+                    a.isCorrect -> Color(0xFF047857)
+                    isDark -> Color(0xFFFB7185)
+                    else -> Color(0xFFBE123C)
+                }
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = if (a.isCorrect) Color(0xFFDCFCE7).copy(alpha = 0.45f) else Color(0xFFFFE4E6).copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, if (a.isCorrect) Color(0xFF10B981).copy(alpha = 0.35f) else Color(0xFFF43F5E).copy(alpha = 0.35f)),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, cardBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
                         ) {
                             Text(
                                 text = listOf(a.chapter, a.unitTopic.takeIf { it != "General" } ?: "").filter { it.isNotBlank() }.joinToString(" · "),
@@ -1613,16 +1624,28 @@ private fun ProgressTab(
                                 text = if (a.isCorrect) "✓ Right (${a.selectedOption})" else "✗ Picked ${a.selectedOption} · Ans ${a.correctOption}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = if (a.isCorrect) Color(0xFF047857) else Color(0xFFBE123C)
+                                color = badgeColor
                             )
                         }
-                        Text(a.questionText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = a.questionText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                         if (!a.isCorrect && a.explanation.isNotBlank()) {
-                            Text(
-                                text = a.explanation,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.55f else 0.75f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = a.explanation,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
                         }
                     }
                 }
