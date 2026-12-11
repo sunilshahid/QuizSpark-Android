@@ -1,6 +1,7 @@
 package com.sunilshahid.quizspark.ui.screens
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -26,10 +28,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sunilshahid.quizspark.data.*
+import com.sunilshahid.quizspark.ui.components.McqCardView
+import com.sunilshahid.quizspark.ui.components.ScorecardScreen
+import com.sunilshahid.quizspark.ui.components.StreakCelebrationBanner
+import com.sunilshahid.quizspark.ui.components.formatDuration
+import com.sunilshahid.quizspark.ui.components.isStreakMilestone
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class MainTab { STUDY, PROGRESS, ADMIN }
-private enum class StudyMode { PRACTICE, TESTS }
+private enum class StudyStage { MODE, ASSIGNED, FILTERS, COUNT, SESSION, RESULTS }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -44,67 +52,287 @@ fun StudentShell(
     onAdminAuthenticated: (AdminUser) -> Unit
 ) {
     var tab by remember { mutableStateOf(MainTab.STUDY) }
-    var studyMode by remember { mutableStateOf(StudyMode.PRACTICE) }
+    var stage by remember { mutableStateOf(StudyStage.MODE) }
+    var studyMode by remember { mutableStateOf("practice") } // "practice" | "test"
+
     var meta by remember { mutableStateOf(MetaData()) }
+    var publishedInfo by remember { mutableStateOf(PublishedTestsResponse()) }
     var streak by remember { mutableIntStateOf(learner.currentStreak) }
 
-    // Quiz Runner state (shared by Practice and Tests)
-    var activeMcqs by remember { mutableStateOf<List<McqItem>>(emptyList()) }
-    var activeIndex by remember { mutableIntStateOf(0) }
-    var isTestMode by remember { mutableStateOf(false) }
+    // Filter + Count + Timer state (shared across Practice & Self-Test just like web StudyPage)
+    var book by remember { mutableStateOf("ALL") }
+    var unit by remember { mutableStateOf("ALL") }
+    var chapter by remember { mutableStateOf("ALL") }
+    var topic by remember { mutableStateOf("ALL") }
+    var selectedTags by remember { mutableStateOf<List<String>>(emptyList()) }
+    var matchingCount by remember { mutableIntStateOf(0) }
+    var loadingCount by remember { mutableStateOf(false) }
+
+    var countMode by remember { mutableStateOf("20") } // "10"|"20"|"30"|"50"|"ALL"|"CUSTOM"
+    var customCount by remember { mutableStateOf("") }
+    var timerType by remember { mutableStateOf("none") } // "none"|"per_q"|"total"
+    var secPerQ by remember { mutableIntStateOf(60) }
+    var totalMin by remember { mutableStateOf("30") }
+    var starting by remember { mutableStateOf(false) }
+    var setupError by remember { mutableStateOf("") }
+
+    // Active Focus Session state
     var activeSessionId by remember { mutableIntStateOf(0) }
-    var selectedAnswers by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
-    var practiceRevealed by remember { mutableStateOf(false) }
-    var testResult by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var activePublishedTitle by remember { mutableStateOf("") }
+    var questions by remember { mutableStateOf<List<McqItem>>(emptyList()) }
+    var currentIdx by remember { mutableIntStateOf(0) }
+    var answers by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var practiceResults by remember { mutableStateOf<Map<Int, PracticeAnswerResult>>(emptyMap()) }
+    var flaggedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var showCancelDialog by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
+
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    var remainingSec by remember { mutableStateOf<Int?>(null) }
+    var sessionRunStreak by remember { mutableIntStateOf(0) }
+    var maxSessionStreak by remember { mutableIntStateOf(0) }
+    var celebrationStreak by remember { mutableStateOf<Int?>(null) }
+
+    // End-of-session scorecard
+    var sessionResult by remember { mutableStateOf<SessionResult?>(null) }
 
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        runCatching { meta = api.getMeta() }
+        runCatching { api.getMeta() }.onSuccess {
+            meta = it
+            matchingCount = it.totalMcqs
+        }
     }
 
-    if (activeMcqs.isNotEmpty()) {
-        val total = activeMcqs.size
-        val currentQ = activeMcqs[activeIndex]
-        val rawProgress = (activeIndex + 1).toFloat() / total.toFloat()
+    LaunchedEffect(stage, tab) {
+        if (tab == MainTab.STUDY && (stage == StudyStage.MODE || stage == StudyStage.ASSIGNED)) {
+            runCatching { api.getPublishedTestsInfo() }.onSuccess { publishedInfo = it }
+        }
+    }
+
+    // Live matching MCQ count whenever filters change
+    LaunchedEffect(book, unit, chapter, topic, selectedTags) {
+        loadingCount = true
+        runCatching { api.countMcqs(book, unit, chapter, topic, selectedTags) }
+            .onSuccess { matchingCount = it }
+        loadingCount = false
+    }
+
+    fun computeInitialSeconds(qCount: Int): Int? = when (timerType) {
+        "per_q" -> qCount * secPerQ
+        "total" -> (totalMin.toIntOrNull()?.coerceAtLeast(1) ?: 30) * 60
+        else -> null
+    }
+
+    fun launchSession(
+        qList: List<McqItem>,
+        targetMode: String,
+        newSessionId: Int = 0,
+        customDurationSec: Int? = null,
+        useCustomDuration: Boolean = false,
+        titleLabel: String = ""
+    ) {
+        studyMode = targetMode
+        questions = qList
+        activeSessionId = newSessionId
+        activePublishedTitle = titleLabel
+        currentIdx = 0
+        answers = emptyMap()
+        practiceResults = emptyMap()
+        flaggedIds = emptySet()
+        showCancelDialog = false
+        elapsedSec = 0
+        sessionRunStreak = 0
+        maxSessionStreak = 0
+        celebrationStreak = null
+        sessionResult = null
+        remainingSec = if (useCustomDuration) customDurationSec else computeInitialSeconds(qList.size)
+        stage = StudyStage.SESSION
+    }
+
+    fun finishPractice() {
+        showCancelDialog = false
+        val review = questions.mapNotNull { q ->
+            val res = practiceResults[q.id] ?: return@mapNotNull null
+            SessionReviewItem(
+                mcq = q.copy(correctOption = res.correctOption, explanation = res.explanation),
+                selectedOption = answers[q.id] ?: "",
+                isCorrect = res.isCorrect,
+                correctOption = res.correctOption,
+                explanation = res.explanation
+            )
+        }
+        if (review.isEmpty()) {
+            stage = StudyStage.MODE
+            return
+        }
+        val correctCount = review.count { it.isCorrect }
+        val total = review.size
+        val acc = if (total > 0) (correctCount * 100) / total else 0
+        val chapBreakdown = review.groupBy { it.mcq.chapter.ifBlank { "General" } }.map { (ch, list) ->
+            val right = list.count { it.isCorrect }
+            ChapterBreakdownItem(ch, list.size, right, if (list.isNotEmpty()) (right * 100) / list.size else 0)
+        }
+        sessionResult = SessionResult(
+            mode = "practice",
+            title = "",
+            totalQuestions = total,
+            correctCount = correctCount,
+            wrongCount = total - correctCount,
+            accuracy = acc,
+            bestStreakInSession = maxSessionStreak,
+            timeTakenSec = elapsedSec,
+            chapterBreakdown = chapBreakdown,
+            review = review
+        )
+        stage = StudyStage.RESULTS
+    }
+
+    fun finishTest() {
+        showCancelDialog = false
+        if (answers.isEmpty()) {
+            stage = StudyStage.MODE
+            return
+        }
+        submitting = true
+        scope.launch {
+            runCatching {
+                api.submitTest(activeSessionId, answers, elapsedSec, activePublishedTitle)
+            }.onSuccess { res ->
+                sessionResult = res
+                stage = StudyStage.RESULTS
+            }.onFailure {
+                setupError = it.message ?: "Failed to submit test"
+            }
+            submitting = false
+        }
+    }
+
+    // Live session clock + countdown timer (auto-finishes at 0!)
+    LaunchedEffect(stage) {
+        if (stage != StudyStage.SESSION) return@LaunchedEffect
+        while (stage == StudyStage.SESSION) {
+            delay(1000)
+            elapsedSec += 1
+            val rem = remainingSec
+            if (rem != null) {
+                if (rem <= 1) {
+                    remainingSec = 0
+                    if (!submitting) {
+                        if (studyMode == "test") finishTest() else finishPractice()
+                    }
+                    break
+                } else {
+                    remainingSec = rem - 1
+                }
+            }
+        }
+    }
+
+    // Full-screen Focus Mode for Active Session
+    if (tab == MainTab.STUDY && stage == StudyStage.SESSION && questions.isNotEmpty()) {
+        val currentQ = questions[currentIdx]
+        val answeredCount = answers.size
+        val practiceRightCount = practiceResults.values.count { it.isCorrect }
+        val rawProgress = if (questions.isNotEmpty()) answeredCount.toFloat() / questions.size.toFloat() else 0f
         val animatedProgress by animateFloatAsState(
-            targetValue = rawProgress,
+            targetValue = rawProgress.coerceIn(0f, 1f),
             animationSpec = WavyProgressIndicatorDefaults.ProgressAnimationSpec,
-            label = "wavy_progress"
+            label = "session_wavy_progress"
         )
 
         Scaffold(
             topBar = {
                 Column {
                     TopAppBar(
-                        title = {
-                            Text(
-                                text = if (isTestMode) "Exam Mode" else "Practice",
-                                fontWeight = FontWeight.Bold
-                            )
-                        },
                         navigationIcon = {
-                            IconButton(onClick = {
-                                activeMcqs = emptyList()
-                                testResult = null
+                            TextButton(onClick = {
+                                if (answeredCount == 0) stage = StudyStage.MODE
+                                else showCancelDialog = true
                             }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Exit")
+                                Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Cancel", fontWeight = FontWeight.SemiBold)
+                            }
+                        },
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    color = if (studyMode == "test") Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            activePublishedTitle.isNotBlank() -> "ASSIGNED"
+                                            studyMode == "test" -> "TEST"
+                                            else -> "PRACTICE"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                remainingSec?.let { rem ->
+                                    Surface(
+                                        color = if (rem <= 60) Color(0xFFE11D48) else Color(0xFFFEF3C7),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "⏱ ${formatDuration(rem)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (rem <= 60) Color.White else Color(0xFFB45309),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                             }
                         },
                         actions = {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(50)
-                            ) {
-                                Text(
-                                    text = "${activeIndex + 1} / $total",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            if (studyMode == "practice") {
+                                Surface(
+                                    color = Color(0xFFDCFCE7),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = "✓ $practiceRightCount",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF166534),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Surface(
+                                    color = Color(0xFFFFEDD5),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = "🔥 $streak",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFC2410C),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                val isFlagged = flaggedIds.contains(currentQ.id)
+                                FilterChip(
+                                    selected = isFlagged,
+                                    onClick = {
+                                        flaggedIds = if (isFlagged) flaggedIds - currentQ.id else flaggedIds + currentQ.id
+                                    },
+                                    label = { Text(if (isFlagged) "Flagged" else "Flag") },
+                                    leadingIcon = { Icon(Icons.Rounded.Flag, null, Modifier.size(16.dp)) }
                                 )
+                                Spacer(Modifier.width(8.dp))
                             }
-                            Spacer(Modifier.width(12.dp))
                         }
                     )
                     LinearWavyProgressIndicator(
@@ -116,239 +344,171 @@ fun StudentShell(
                 }
             }
         ) { innerPadding ->
-            if (testResult != null) {
-                val (score, outOf) = testResult!!
-                val pct = if (outOf > 0) (score * 100) / outOf else 0
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(28.dp),
-                        modifier = Modifier.size(84.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.EmojiEvents,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(44.dp)
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(20.dp))
-                    Text("Test Completed!", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.ExtraBold)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "$score / $outOf correct ($pct%)",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (studyMode == "practice") {
+                    StreakCelebrationBanner(
+                        streak = celebrationStreak,
+                        learnerName = learner.name,
+                        totalRight = practiceRightCount,
+                        onDismiss = { celebrationStreak = null }
                     )
-                    Spacer(Modifier.height(28.dp))
-                    Button(
-                        onClick = {
-                            activeMcqs = emptyList()
-                            testResult = null
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp),
-                        shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Text("Back to Study", fontWeight = FontWeight.Bold)
-                    }
                 }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (currentQ.chapter.isNotBlank() || currentQ.book.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(
-                                text = listOf(currentQ.book, currentQ.chapter)
-                                    .filter { it.isNotBlank() }
-                                    .joinToString(" • "),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
 
-                    ElevatedCard(
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = currentQ.questionText,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(20.dp)
-                        )
-                    }
-
-                    val chosen = selectedAnswers[currentQ.id]
-                    val options = listOf(
-                        "A" to currentQ.optionA,
-                        "B" to currentQ.optionB,
-                        "C" to currentQ.optionC,
-                        "D" to currentQ.optionD
-                    ).filter { it.second.isNotBlank() }
-
-                    options.forEach { (letter, optText) ->
-                        val isSelected = chosen == letter
-                        val showFeedback = !isTestMode && practiceRevealed
-                        val isRight = letter.equals(currentQ.correctOption, ignoreCase = true)
-
-                        val containerColor = when {
-                            showFeedback && isRight -> Color(0xFFDCFCE7)
-                            showFeedback && isSelected && !isRight -> Color(0xFFFFE4E6)
-                            isSelected -> MaterialTheme.colorScheme.primaryContainer
-                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                        }
-
-                        val contentColor = when {
-                            showFeedback && isRight -> Color(0xFF14532D)
-                            showFeedback && isSelected && !isRight -> Color(0xFF881337)
-                            isSelected -> MaterialTheme.colorScheme.onPrimaryContainer
-                            else -> MaterialTheme.colorScheme.onSurface
-                        }
-
-                        Surface(
-                            onClick = {
-                                if (!isTestMode && practiceRevealed) return@Surface
-                                selectedAnswers = selectedAnswers + (currentQ.id to letter)
-                                if (!isTestMode) {
-                                    practiceRevealed = true
-                                    scope.launch {
-                                        runCatching { api.submitPracticeAnswer(currentQ.id, letter) }
-                                            .onSuccess { (_, newStreak) ->
-                                                if (newStreak > 0) streak = newStreak
+                McqCardView(
+                    mcq = currentQ,
+                    questionNumber = currentIdx + 1,
+                    totalQuestions = questions.size,
+                    selectedOption = answers[currentQ.id],
+                    result = if (studyMode == "practice") practiceResults[currentQ.id] else null,
+                    disabled = submitting,
+                    onSelect = { opt ->
+                        if (studyMode == "test") {
+                            answers = answers + (currentQ.id to opt)
+                        } else {
+                            if (practiceResults.containsKey(currentQ.id) || submitting) return@McqCardView
+                            answers = answers + (currentQ.id to opt)
+                            submitting = true
+                            scope.launch {
+                                runCatching { api.submitPracticeAnswer(currentQ.id, opt) }
+                                    .onSuccess { res ->
+                                        practiceResults = practiceResults + (currentQ.id to res)
+                                        streak = res.currentStreak
+                                        if (res.isCorrect) {
+                                            sessionRunStreak += 1
+                                            if (sessionRunStreak > maxSessionStreak) maxSessionStreak = sessionRunStreak
+                                            if (isStreakMilestone(res.currentStreak)) {
+                                                celebrationStreak = res.currentStreak
                                             }
+                                        } else {
+                                            sessionRunStreak = 0
+                                        }
                                     }
-                                }
-                            },
-                            shape = RoundedCornerShape(20.dp),
-                            color = containerColor,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = contentColor.copy(alpha = 0.14f)
-                                ) {
-                                    Text(
-                                        text = letter,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = contentColor,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Text(
-                                    text = optText,
-                                    color = contentColor,
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
+                                submitting = false
                             }
                         }
                     }
+                )
 
-                    if (!isTestMode && practiceRevealed && currentQ.explanation.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(
-                                    text = "Explanation",
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = currentQ.explanation,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { if (currentIdx > 0) currentIdx -= 1 },
+                        enabled = currentIdx > 0,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(16.dp)
                     ) {
-                        if (activeIndex > 0) {
-                            OutlinedButton(
-                                onClick = {
-                                    activeIndex--
-                                    practiceRevealed = selectedAnswers.containsKey(activeMcqs[activeIndex].id)
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(52.dp),
-                                shape = RoundedCornerShape(18.dp)
-                            ) {
-                                Text("Previous")
-                            }
-                        }
+                        Icon(Icons.Rounded.ArrowBack, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Previous")
+                    }
 
+                    if (currentIdx < questions.size - 1) {
                         Button(
-                            onClick = {
-                                if (activeIndex < total - 1) {
-                                    activeIndex++
-                                    practiceRevealed = selectedAnswers.containsKey(activeMcqs[activeIndex].id)
-                                } else if (isTestMode) {
-                                    scope.launch {
-                                        runCatching { api.submitTest(activeSessionId, selectedAnswers) }
-                                            .onSuccess { testResult = it }
-                                    }
-                                } else {
-                                    activeMcqs = emptyList()
-                                }
-                            },
+                            onClick = { currentIdx += 1 },
                             modifier = Modifier
-                                .weight(1.4f)
+                                .weight(1.2f)
                                 .height(52.dp),
-                            shape = RoundedCornerShape(18.dp)
+                            shape = RoundedCornerShape(16.dp)
                         ) {
+                            Text("Next", fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.Rounded.ArrowForward, null, Modifier.size(18.dp))
+                        }
+                    } else {
+                        Button(
+                            onClick = { if (studyMode == "test") finishTest() else finishPractice() },
+                            enabled = !submitting,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .height(52.dp),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Icon(Icons.Rounded.Send, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = when {
-                                    activeIndex < total - 1 -> "Next"
-                                    isTestMode -> "Submit Test"
-                                    else -> "Finish"
-                                },
+                                text = if (studyMode == "test") "Submit Test" else "Finish & Score",
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
             }
+
+            if (showCancelDialog) {
+                AlertDialog(
+                    onDismissRequest = { showCancelDialog = false },
+                    title = {
+                        Text(
+                            text = "Leave this ${if (studyMode == "test") "test" else "session"}?",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Text("You've answered $answeredCount of ${questions.size} questions so far.")
+                    },
+                    confirmButton = {
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            onClick = { if (studyMode == "test") finishTest() else finishPractice() }
+                        ) {
+                            Text(if (studyMode == "test") "Submit & View Score" else "Finish & View Score")
+                        }
+                    },
+                    dismissButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                onClick = {
+                                    showCancelDialog = false
+                                    stage = StudyStage.MODE
+                                }
+                            ) {
+                                Text("Cancel & Go Home", color = MaterialTheme.colorScheme.error)
+                            }
+                            TextButton(onClick = { showCancelDialog = false }) {
+                                Text("Keep Studying")
+                            }
+                        }
+                    }
+                )
+            }
         }
         return
     }
 
+    // Full-screen End-of-Session Scorecard (matches web StudyPage Step 5)
+    if (tab == MainTab.STUDY && stage == StudyStage.RESULTS && sessionResult != null) {
+        val res = sessionResult!!
+        ScorecardScreen(
+            results = res,
+            flaggedIds = flaggedIds,
+            isPublishedTest = activePublishedTitle.isNotBlank(),
+            onRetryMissed = {
+                val missed = res.review.filter { !it.isCorrect }.map { it.mcq }
+                if (missed.isNotEmpty()) {
+                    launchSession(missed, "practice", newSessionId = 0, customDurationSec = null, useCustomDuration = true)
+                }
+            },
+            onBackHome = {
+                sessionResult = null
+                stage = StudyStage.MODE
+            }
+        )
+        return
+    }
+
+    // Main App Chrome (TopAppBar + 3-Tab Bottom Navigation: Study | Progress | Admin)
     Scaffold(
         topBar = {
             TopAppBar(
@@ -365,12 +525,7 @@ fun StudentShell(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                         Spacer(Modifier.width(10.dp))
                         Column {
@@ -397,10 +552,7 @@ fun StudentShell(
                         )
                     }
                     IconButton(onClick = onToggleDark) {
-                        Icon(
-                            if (darkMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = "Theme"
-                        )
+                        Icon(if (darkMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode, contentDescription = "Theme")
                     }
                     IconButton(onClick = onSwitchAccount) {
                         Icon(Icons.Rounded.Logout, contentDescription = "Sign Out")
@@ -425,11 +577,7 @@ fun StudentShell(
                 NavigationBarItem(
                     selected = tab == MainTab.ADMIN,
                     onClick = {
-                        if (admin != null) {
-                            onOpenAdmin()
-                        } else {
-                            tab = MainTab.ADMIN
-                        }
+                        if (admin != null) onOpenAdmin() else tab = MainTab.ADMIN
                     },
                     icon = { Icon(Icons.Rounded.AdminPanelSettings, null) },
                     label = { Text("Admin") }
@@ -443,48 +591,163 @@ fun StudentShell(
                 .padding(innerPadding)
         ) {
             when (tab) {
-                MainTab.STUDY -> StudyHubTab(
-                    api = api,
-                    learner = learner,
-                    meta = meta,
-                    mode = studyMode,
-                    onModeChange = { studyMode = it },
-                    onStartPractice = { mcqs ->
-                        isTestMode = false
-                        activeMcqs = mcqs
-                        activeIndex = 0
-                        selectedAnswers = emptyMap()
-                        practiceRevealed = false
-                        testResult = null
-                    },
-                    onStartTest = { sessionId, mcqs ->
-                        isTestMode = true
-                        activeSessionId = sessionId
-                        activeMcqs = mcqs
-                        activeIndex = 0
-                        selectedAnswers = emptyMap()
-                        practiceRevealed = false
-                        testResult = null
-                    }
-                )
+                MainTab.STUDY -> when (stage) {
+                    StudyStage.MODE -> StudyModeHome(
+                        learner = learner,
+                        meta = meta,
+                        publishedInfo = publishedInfo,
+                        starting = starting,
+                        onChoosePractice = {
+                            studyMode = "practice"
+                            stage = StudyStage.FILTERS
+                        },
+                        onChooseSelfTest = {
+                            studyMode = "test"
+                            stage = StudyStage.FILTERS
+                        },
+                        onOpenAssigned = { stage = StudyStage.ASSIGNED },
+                        onStartPublishedTest = { pt ->
+                            starting = true
+                            scope.launch {
+                                runCatching { api.startPublishedTest(pt.id) }
+                                    .onSuccess { (sid, mins, mcqs) ->
+                                        if (mcqs.isNotEmpty()) {
+                                            launchSession(
+                                                qList = mcqs,
+                                                targetMode = "test",
+                                                newSessionId = sid,
+                                                customDurationSec = if (mins > 0) mins * 60 else null,
+                                                useCustomDuration = true,
+                                                titleLabel = pt.title
+                                            )
+                                        }
+                                    }
+                                starting = false
+                            }
+                        }
+                    )
+
+                    StudyStage.ASSIGNED -> AssignedTestsScreen(
+                        publishedInfo = publishedInfo,
+                        starting = starting,
+                        onBack = { stage = StudyStage.MODE },
+                        onStartTest = { pt ->
+                            starting = true
+                            scope.launch {
+                                runCatching { api.startPublishedTest(pt.id) }
+                                    .onSuccess { (sid, mins, mcqs) ->
+                                        if (mcqs.isNotEmpty()) {
+                                            launchSession(
+                                                qList = mcqs,
+                                                targetMode = "test",
+                                                newSessionId = sid,
+                                                customDurationSec = if (mins > 0) mins * 60 else null,
+                                                useCustomDuration = true,
+                                                titleLabel = pt.title
+                                            )
+                                        }
+                                    }
+                                starting = false
+                            }
+                        },
+                        onPracticeSimilar = { pt ->
+                            studyMode = "practice"
+                            book = pt.book.ifBlank { "ALL" }
+                            unit = pt.unit.ifBlank { "ALL" }
+                            chapter = pt.chapter.ifBlank { "ALL" }
+                            topic = pt.unitTopic.ifBlank { "ALL" }
+                            selectedTags = pt.tags
+                            stage = StudyStage.COUNT
+                        }
+                    )
+
+                    StudyStage.FILTERS -> FiltersStepScreen(
+                        mode = studyMode,
+                        meta = meta,
+                        book = book, onBook = { book = it },
+                        unit = unit, onUnit = { unit = it },
+                        chapter = chapter, onChapter = { chapter = it },
+                        topic = topic, onTopic = { topic = it },
+                        selectedTags = selectedTags,
+                        onToggleTag = { t ->
+                            selectedTags = if (selectedTags.contains(t)) selectedTags - t else selectedTags + t
+                        },
+                        onClearTags = { selectedTags = emptyList() },
+                        matchingCount = matchingCount,
+                        loadingCount = loadingCount,
+                        onBack = { stage = StudyStage.MODE },
+                        onContinue = { stage = StudyStage.COUNT }
+                    )
+
+                    StudyStage.COUNT -> CountAndTimerStepScreen(
+                        mode = studyMode,
+                        matchingCount = matchingCount,
+                        countMode = countMode,
+                        customCount = customCount,
+                        timerType = timerType,
+                        secPerQ = secPerQ,
+                        totalMin = totalMin,
+                        starting = starting,
+                        error = setupError,
+                        onSelectCountMode = { m ->
+                            countMode = m
+                            if (m != "CUSTOM") customCount = ""
+                        },
+                        onCustomCountChange = { v ->
+                            customCount = v.filter(Char::isDigit)
+                            countMode = if (customCount.isNotBlank()) "CUSTOM" else "20"
+                        },
+                        onSelectTimerType = { timerType = it },
+                        onSelectSecPerQ = { secPerQ = it },
+                        onTotalMinChange = { totalMin = it.filter(Char::isDigit) },
+                        onBack = { stage = StudyStage.FILTERS },
+                        onStart = {
+                            setupError = ""
+                            val countStr = when (countMode) {
+                                "ALL" -> "ALL"
+                                "CUSTOM" -> customCount
+                                else -> countMode
+                            }
+                            val numVal = countStr.toIntOrNull()
+                            if (countStr != "ALL" && (numVal == null || numVal < 1 || numVal > 500)) {
+                                setupError = "Choose between 1 and 500 MCQs, or select All."
+                                return@CountAndTimerStepScreen
+                            }
+                            starting = true
+                            scope.launch {
+                                runCatching {
+                                    if (studyMode == "practice") {
+                                        val mcqs = api.getPracticeMcqs(book, unit, chapter, topic, selectedTags, countStr)
+                                        if (mcqs.isEmpty()) error("No MCQs match those filters yet.")
+                                        launchSession(mcqs, "practice")
+                                    } else {
+                                        val countArg: Any = if (countStr == "ALL") "ALL" else numVal!!
+                                        val (sid, mcqs) = api.startSelfTest(book, unit, chapter, topic, selectedTags, countArg)
+                                        if (mcqs.isEmpty()) error("No MCQs match those filters yet.")
+                                        launchSession(mcqs, "test", newSessionId = sid)
+                                    }
+                                }.onFailure {
+                                    setupError = it.message ?: "Failed to start session"
+                                }
+                                starting = false
+                            }
+                        }
+                    )
+
+                    else -> Unit
+                }
 
                 MainTab.PROGRESS -> ProgressTab(
                     api = api,
-                    onPracticeChapter = { chapterName ->
-                        scope.launch {
-                            runCatching {
-                                api.getPracticeMcqs("ALL", "ALL", chapterName, "ALL", "ALL", 15)
-                            }.onSuccess { mcqs ->
-                                if (mcqs.isNotEmpty()) {
-                                    isTestMode = false
-                                    activeMcqs = mcqs
-                                    activeIndex = 0
-                                    selectedAnswers = emptyMap()
-                                    practiceRevealed = false
-                                    testResult = null
-                                }
-                            }
-                        }
+                    onPracticeTopic = { ch, tp ->
+                        studyMode = "practice"
+                        book = "ALL"
+                        unit = "ALL"
+                        chapter = ch.ifBlank { "ALL" }
+                        topic = tp.ifBlank { "ALL" }
+                        selectedTags = emptyList()
+                        tab = MainTab.STUDY
+                        stage = StudyStage.COUNT
                     }
                 )
 
@@ -498,182 +761,577 @@ fun StudentShell(
 }
 
 @Composable
-private fun StudyHubTab(
-    api: QuizSparkApi,
+private fun StudyModeHome(
     learner: Learner,
     meta: MetaData,
-    mode: StudyMode,
-    onModeChange: (StudyMode) -> Unit,
-    onStartPractice: (List<McqItem>) -> Unit,
-    onStartTest: (Int, List<McqItem>) -> Unit
+    publishedInfo: PublishedTestsResponse,
+    starting: Boolean,
+    onChoosePractice: () -> Unit,
+    onChooseSelfTest: () -> Unit,
+    onOpenAssigned: () -> Unit,
+    onStartPublishedTest: (PublishedTest) -> Unit
 ) {
+    val firstName = learner.name.substringBefore(" ")
+    val nextPending = publishedInfo.tests.firstOrNull { !it.attempted }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Segmented switcher inside Study tab: Practice | Tests
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            SegmentedButton(
-                selected = mode == StudyMode.PRACTICE,
-                onClick = { onModeChange(StudyMode.PRACTICE) },
-                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                icon = {
-                    if (mode == StudyMode.PRACTICE) {
-                        Icon(Icons.Rounded.School, contentDescription = null, modifier = Modifier.size(18.dp))
+        // Pending Assigned Test Banner (exact web StudyPage banner!)
+        if (nextPending != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Brush.horizontalGradient(listOf(Color(0xFFF59E0B), Color(0xFFF97316))))
+                    .padding(16.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(color = Color.White.copy(alpha = 0.22f), shape = RoundedCornerShape(12.dp)) {
+                            Icon(Icons.Rounded.NotificationsActive, null, tint = Color.White, modifier = Modifier.padding(8.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "NEW TEST ASSIGNED" + if (publishedInfo.pendingCount > 1) " (${publishedInfo.pendingCount} pending)" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFFFEF3C7)
+                            )
+                            Text(nextPending.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text(
+                                text = "${nextPending.questionCount} MCQs · ${if (nextPending.timeLimitMin > 0) "${nextPending.timeLimitMin} min" else "Untimed"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { onStartPublishedTest(nextPending) },
+                        enabled = !starting,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFFB45309)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Start Assigned Test", fontWeight = FontWeight.ExtraBold)
                     }
                 }
-            ) {
-                Text("Practice", fontWeight = FontWeight.SemiBold)
-            }
-            SegmentedButton(
-                selected = mode == StudyMode.TESTS,
-                onClick = { onModeChange(StudyMode.TESTS) },
-                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                icon = {
-                    if (mode == StudyMode.TESTS) {
-                        Icon(Icons.Rounded.Assignment, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                }
-            ) {
-                Text("Tests", fontWeight = FontWeight.SemiBold)
             }
         }
 
-        if (mode == StudyMode.PRACTICE) {
-            PracticeBuilderCard(api = api, learner = learner, meta = meta, onStart = onStartPractice)
-        } else {
-            TestsSection(api = api, onStartTest = onStartTest)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Welcome, $firstName!",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = "Choose how you want to study today (${meta.totalMcqs} MCQs in bank).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        ModeOptionCard(
+            title = "Practice",
+            subtitle = "Instant answer reveal, explanations, streak cheers, and optional timer.",
+            cta = "Choose Topics",
+            icon = Icons.Rounded.MenuBook,
+            accent = Color(0xFF4F46E5),
+            onClick = onChoosePractice
+        )
+
+        ModeOptionCard(
+            title = "Self-Test",
+            subtitle = "Build your own timed exam with question flagging and final grading.",
+            cta = "Configure Test",
+            icon = Icons.Rounded.AssignmentTurnedIn,
+            accent = Color(0xFFD97706),
+            onClick = onChooseSelfTest
+        )
+
+        ModeOptionCard(
+            title = "Assigned Tests",
+            subtitle = "Official tests published by your instructor (${publishedInfo.tests.size} active).",
+            cta = "View Tests",
+            icon = Icons.Rounded.Notifications,
+            accent = Color(0xFF059669),
+            badge = if (publishedInfo.pendingCount > 0) "${publishedInfo.pendingCount} New" else null,
+            onClick = onOpenAssigned
+        )
+    }
+}
+
+@Composable
+private fun ModeOptionCard(
+    title: String,
+    subtitle: String,
+    cta: String,
+    icon: ImageVector,
+    accent: Color,
+    badge: String? = null,
+    onClick: () -> Unit
+) {
+    ElevatedCard(
+        onClick = onClick,
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                color = accent.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.size(52.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(26.dp))
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                    if (badge != null) {
+                        Surface(color = Color(0xFFE11D48), shape = RoundedCornerShape(50)) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(cta, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = accent)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(Icons.Rounded.ArrowForward, null, tint = accent, modifier = Modifier.size(16.dp))
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PracticeBuilderCard(
-    api: QuizSparkApi,
-    learner: Learner,
-    meta: MetaData,
-    onStart: (List<McqItem>) -> Unit
+private fun AssignedTestsScreen(
+    publishedInfo: PublishedTestsResponse,
+    starting: Boolean,
+    onBack: () -> Unit,
+    onStartTest: (PublishedTest) -> Unit,
+    onPracticeSimilar: (PublishedTest) -> Unit
 ) {
-    var book by remember { mutableStateOf("ALL") }
-    var unit by remember { mutableStateOf("ALL") }
-    var chapter by remember { mutableStateOf("ALL") }
-    var topic by remember { mutableStateOf("ALL") }
-    var tag by remember { mutableStateOf("ALL") }
-    var limit by remember { mutableIntStateOf(15) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-
-    // Hero welcome card
-    Surface(
-        shape = RoundedCornerShape(26.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.fillMaxWidth()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
-            modifier = Modifier.padding(18.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Ready to practice, ${learner.name.substringBefore(" ")}?",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Filter by book, chapter, or jump straight into a mixed set.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
+            TextButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Back to Home")
             }
-            Spacer(Modifier.width(12.dp))
-            Icon(
-                Icons.Rounded.Bolt,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(36.dp)
+            Text(
+                text = "${publishedInfo.tests.size} Active",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF059669)
             )
         }
-    }
 
-    // Compact 2-column filter card
-    ElevatedCard(
-        shape = RoundedCornerShape(26.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text("Filters", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text("Assigned Tests", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                CompactFilterField("Book", book, listOf("ALL") + meta.books, { book = it }, Modifier.weight(1f))
-                CompactFilterField("Unit", unit, listOf("ALL") + meta.units, { unit = it }, Modifier.weight(1f))
+        if (publishedInfo.tests.isEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "No assigned tests published right now. Try Practice or Self-Test!",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(18.dp)
+                )
             }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                CompactFilterField("Chapter", chapter, listOf("ALL") + meta.chapters, { chapter = it }, Modifier.weight(1f))
-                CompactFilterField("Topic", topic, listOf("ALL") + meta.topics, { topic = it }, Modifier.weight(1f))
-            }
-
-            CompactFilterField("Tag", tag, listOf("ALL") + meta.tags, { tag = it }, Modifier.fillMaxWidth())
-
-            Text(
-                text = "Questions",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            val counts = listOf(10, 15, 25, 50)
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                counts.forEachIndexed { idx, count ->
-                    SegmentedButton(
-                        selected = limit == count,
-                        onClick = { limit = count },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = counts.size)
-                    ) {
-                        Text("$count", fontWeight = FontWeight.SemiBold)
+        } else {
+            publishedInfo.tests.forEach { pt ->
+                ElevatedCard(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(pt.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            Surface(
+                                color = if (pt.attempted) Color(0xFFDCFCE7) else Color(0xFFFEF3C7),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = if (pt.attempted) "${pt.score}/${pt.total} (${pt.accuracy}%)" else "Pending",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (pt.attempted) Color(0xFF166534) else Color(0xFFB45309),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        if (pt.description.isNotBlank()) {
+                            Text(pt.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Text(
+                            text = "${pt.questionCount} MCQs · ${if (pt.timeLimitMin > 0) "${pt.timeLimitMin} min limit" else "Untimed"}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (pt.attempted) {
+                            OutlinedButton(
+                                onClick = { onPracticeSimilar(pt) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Rounded.MenuBook, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Practice Similar Topics", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Button(
+                                onClick = { onStartTest(pt) },
+                                enabled = !starting,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Start Test", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
 
-            if (error.isNotBlank()) {
-                Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+@Composable
+private fun FiltersStepScreen(
+    mode: String,
+    meta: MetaData,
+    book: String, onBook: (String) -> Unit,
+    unit: String, onUnit: (String) -> Unit,
+    chapter: String, onChapter: (String) -> Unit,
+    topic: String, onTopic: (String) -> Unit,
+    selectedTags: List<String>,
+    onToggleTag: (String) -> Unit,
+    onClearTags: () -> Unit,
+    matchingCount: Int,
+    loadingCount: Boolean,
+    onBack: () -> Unit,
+    onContinue: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Back")
             }
+            Surface(
+                color = if (mode == "test") Color(0xFFFEF3C7) else MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(50)
+            ) {
+                Text(
+                    text = if (mode == "test") "Self-Test · Step 2 of 3" else "Practice · Step 2 of 3",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (mode == "test") Color(0xFFB45309) else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
 
-            Button(
-                onClick = {
-                    loading = true
-                    error = ""
-                    scope.launch {
-                        try {
-                            val mcqs = api.getPracticeMcqs(book, unit, chapter, topic, tag, limit)
-                            if (mcqs.isEmpty()) error = "No MCQs found for these filters."
-                            else onStart(mcqs)
-                        } catch (e: Exception) {
-                            error = e.message ?: "Could not load MCQs"
-                        } finally {
-                            loading = false
+        Text("Select Categories & Tags", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
+
+        // Live Matching Bank Counter
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Storage, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    Text("Matching MCQs in Bank", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                Surface(color = MaterialTheme.colorScheme.primary, shape = RoundedCornerShape(10.dp)) {
+                    Text(
+                        text = if (loadingCount) "..." else "$matchingCount MCQs",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    CompactFilterField("Book", book, listOf("ALL") + meta.books, onBook, Modifier.weight(1f))
+                    CompactFilterField("Unit", unit, listOf("ALL") + meta.units, onUnit, Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    CompactFilterField("Chapter", chapter, listOf("ALL") + meta.chapters, onChapter, Modifier.weight(1f))
+                    CompactFilterField("Topic", topic, listOf("ALL") + meta.topics, onTopic, Modifier.weight(1f))
+                }
+
+                Text("Tags", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = selectedTags.isEmpty(),
+                            onClick = onClearTags,
+                            label = { Text("All Tags") }
+                        )
+                        meta.tags.take(2).forEach { t ->
+                            FilterChip(
+                                selected = selectedTags.contains(t),
+                                onClick = { onToggleTag(t) },
+                                label = { Text(t) }
+                            )
                         }
                     }
-                },
-                enabled = !loading,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-                shape = RoundedCornerShape(18.dp)
-            ) {
-                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(if (loading) "Loading MCQs..." else "Start Practice ($limit MCQs)", fontWeight = FontWeight.Bold)
+                    if (meta.tags.size > 2) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            meta.tags.drop(2).take(3).forEach { t ->
+                                FilterChip(
+                                    selected = selectedTags.contains(t),
+                                    onClick = { onToggleTag(t) },
+                                    label = { Text(t) }
+                                )
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        Button(
+            onClick = onContinue,
+            enabled = matchingCount > 0,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(18.dp)
+        ) {
+            Text(
+                text = if (matchingCount == 0) "No MCQs Match These Filters" else "Continue to Count & Timer",
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(Icons.Rounded.ArrowForward, null, Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun CountAndTimerStepScreen(
+    mode: String,
+    matchingCount: Int,
+    countMode: String,
+    customCount: String,
+    timerType: String,
+    secPerQ: Int,
+    totalMin: String,
+    starting: Boolean,
+    error: String,
+    onSelectCountMode: (String) -> Unit,
+    onCustomCountChange: (String) -> Unit,
+    onSelectTimerType: (String) -> Unit,
+    onSelectSecPerQ: (Int) -> Unit,
+    onTotalMinChange: (String) -> Unit,
+    onBack: () -> Unit,
+    onStart: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Back to Categories")
+            }
+            Surface(
+                color = if (mode == "test") Color(0xFFFEF3C7) else MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(50)
+            ) {
+                Text(
+                    text = "Step 3 of 3",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (mode == "test") Color(0xFFB45309) else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        Text("How many MCQs?", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
+        Text(
+            text = "$matchingCount MCQs available for your selection.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                val presets = listOf("10", "20", "30", "50", "ALL")
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    presets.forEachIndexed { idx, p ->
+                        SegmentedButton(
+                            selected = countMode == p,
+                            onClick = { onSelectCountMode(p) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = presets.size)
+                        ) {
+                            Text(if (p == "ALL") "All" else p, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = customCount,
+                    onValueChange = onCustomCountChange,
+                    label = { Text("Or custom count (1–500)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Text("Timer (Optional)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                val timers = listOf("none" to "Untimed", "per_q" to "Per MCQ", "total" to "Total Min")
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    timers.forEachIndexed { idx, (id, label) ->
+                        SegmentedButton(
+                            selected = timerType == id,
+                            onClick = { onSelectTimerType(id) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = timers.size)
+                        ) {
+                            Text(label, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                }
+
+                if (timerType == "per_q") {
+                    val secs = listOf(30, 60, 90)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        secs.forEachIndexed { idx, s ->
+                            SegmentedButton(
+                                selected = secPerQ == s,
+                                onClick = { onSelectSecPerQ(s) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = secs.size)
+                            ) {
+                                Text("${s}s / Q", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                if (timerType == "total") {
+                    val mins = listOf("15", "30", "45", "60")
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        mins.forEachIndexed { idx, m ->
+                            SegmentedButton(
+                                selected = totalMin == m,
+                                onClick = { onTotalMinChange(m) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = mins.size)
+                            ) {
+                                Text("${m}m", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = totalMin,
+                        onValueChange = onTotalMinChange,
+                        label = { Text("Custom minutes") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                }
+
+                if (error.isNotBlank()) {
+                    Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        Button(
+            onClick = onStart,
+            enabled = !starting && matchingCount > 0,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (mode == "test") Color(0xFFD97706) else MaterialTheme.colorScheme.primary
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(18.dp)
+        ) {
+            Icon(Icons.Rounded.PlayArrow, null)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = when {
+                    starting -> "Starting..."
+                    mode == "test" -> "Start Self-Test"
+                    else -> "Start Practice"
+                },
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }
@@ -701,11 +1359,7 @@ private fun CompactFilterField(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(
                         text = if (value == "ALL") "All" else value,
                         style = MaterialTheme.typography.bodyMedium,
@@ -731,196 +1385,15 @@ private fun CompactFilterField(
     }
 }
 
-@Composable
-private fun TestsSection(
-    api: QuizSparkApi,
-    onStartTest: (Int, List<McqItem>) -> Unit
-) {
-    var tests by remember { mutableStateOf<List<PublishedTest>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var starting by remember { mutableStateOf(false) }
-    var selfCount by remember { mutableIntStateOf(20) }
-    var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(Unit) {
-        runCatching { api.getPublishedTests() }
-            .onSuccess { tests = it }
-            .onFailure { error = it.message ?: "Failed to load tests" }
-        loading = false
-    }
-
-    // Quick Self-Test card
-    ElevatedCard(
-        shape = RoundedCornerShape(26.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text("Quick Self-Test", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            }
-            Text(
-                text = "Generate a timed exam from the full question bank and get graded at the end.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            val counts = listOf(10, 20, 30)
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                counts.forEachIndexed { idx, c ->
-                    SegmentedButton(
-                        selected = selfCount == c,
-                        onClick = { selfCount = c },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = counts.size)
-                    ) {
-                        Text("$c MCQs", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-            FilledTonalButton(
-                onClick = {
-                    starting = true
-                    error = ""
-                    scope.launch {
-                        runCatching { api.startSelfTest("ALL", "ALL", "ALL", "ALL", "ALL", selfCount) }
-                            .onSuccess { (sid, mcqs) ->
-                                if (mcqs.isNotEmpty()) onStartTest(sid, mcqs)
-                                else error = "No MCQs available for self-test."
-                            }
-                            .onFailure { error = it.message ?: "Could not start self-test" }
-                        starting = false
-                    }
-                },
-                enabled = !starting,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Text(if (starting) "Starting..." else "Start $selfCount-MCQ Self-Test", fontWeight = FontWeight.Bold)
-            }
-        }
-    }
-
-    Text(
-        text = "Assigned Tests",
-        style = MaterialTheme.typography.titleLarge,
-        fontWeight = FontWeight.ExtraBold
-    )
-
-    if (error.isNotBlank()) {
-        Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-    }
-
-    if (loading) {
-        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
-        }
-    } else if (tests.isEmpty()) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-            shape = RoundedCornerShape(22.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = "No assigned tests published right now.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(18.dp)
-            )
-        }
-    } else {
-        tests.forEach { t ->
-            ElevatedCard(
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = t.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Surface(
-                            color = if (t.attempted) MaterialTheme.colorScheme.tertiaryContainer
-                            else MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(
-                                text = if (t.attempted) "${t.score}/${t.total}" else "New",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (t.attempted) MaterialTheme.colorScheme.onTertiaryContainer
-                                else MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    if (t.description.isNotBlank()) {
-                        Text(
-                            text = t.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AssistChip(
-                            onClick = {},
-                            label = { Text("${t.questionCount} MCQs") },
-                            leadingIcon = { Icon(Icons.Rounded.Quiz, null, Modifier.size(16.dp)) }
-                        )
-                        AssistChip(
-                            onClick = {},
-                            label = { Text(if (t.timeLimitMin > 0) "${t.timeLimitMin} min" else "Untimed") },
-                            leadingIcon = { Icon(Icons.Rounded.Schedule, null, Modifier.size(16.dp)) }
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            starting = true
-                            error = ""
-                            scope.launch {
-                                runCatching { api.startPublishedTest(t.id) }
-                                    .onSuccess { (sid, _, mcqs) ->
-                                        if (mcqs.isNotEmpty()) onStartTest(sid, mcqs)
-                                        else error = "This test has no MCQs yet."
-                                    }
-                                    .onFailure { error = it.message ?: "Failed to start test" }
-                                starting = false
-                            }
-                        },
-                        enabled = !starting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text(if (t.attempted) "Retake Test" else "Start Assigned Test", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ProgressTab(
     api: QuizSparkApi,
-    onPracticeChapter: (String) -> Unit
+    onPracticeTopic: (String, String) -> Unit
 ) {
     var progress by remember { mutableStateOf<ProgressData?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var attemptFilter by remember { mutableStateOf("all") } // all | right | wrong
 
     LaunchedEffect(Unit) {
         runCatching { progress = api.getLearnerProgress() }
@@ -928,18 +1401,23 @@ private fun ProgressTab(
     }
 
     if (loading) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
-        }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
+    val p = progress
+    if (p == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Could not load progress yet.") }
         return
     }
 
-    val p = progress
-    if (p == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Could not load progress yet.")
+    val filteredAttempts = remember(p.attempts, attemptFilter) {
+        p.attempts.filter { a ->
+            when (attemptFilter) {
+                "right" -> a.isCorrect
+                "wrong" -> !a.isCorrect
+                else -> true
+            }
         }
-        return
     }
 
     LazyColumn(
@@ -949,33 +1427,21 @@ private fun ProgressTab(
     ) {
         item {
             Surface(
-                shape = RoundedCornerShape(28.dp),
+                shape = RoundedCornerShape(26.dp),
                 color = MaterialTheme.colorScheme.primaryContainer,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom
                     ) {
                         Column {
-                            Text(
-                                text = "Overall Accuracy",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                            )
-                            Text(
-                                text = "${p.accuracy}%",
-                                style = MaterialTheme.typography.displaySmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Text("Overall Accuracy", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f))
+                            Text("${p.accuracy}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onPrimaryContainer)
                         }
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
+                        Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), shape = RoundedCornerShape(14.dp)) {
                             Text(
                                 text = "Best Streak: 🔥 ${p.bestStreak}",
                                 style = MaterialTheme.typography.labelLarge,
@@ -992,51 +1458,47 @@ private fun ProgressTab(
             }
         }
 
+        // Clickable KPI Cards (tap Right or Wrong to filter history!)
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                StatCard("Answered", "${p.totalAnswered}", Modifier.weight(1f))
-                StatCard("Correct", "${p.totalCorrect}", Modifier.weight(1f))
-                StatCard("Wrong", "${p.wrongCount}", Modifier.weight(1f))
-                StatCard("Tests", "${p.testsCompleted}", Modifier.weight(1f))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StatCard("Answered", "${p.totalAnswered}", Modifier.weight(1f)) { attemptFilter = "all" }
+                StatCard("Correct", "${p.totalCorrect}", Modifier.weight(1f)) { attemptFilter = "right" }
+                StatCard("Wrong", "${p.wrongCount}", Modifier.weight(1f)) { attemptFilter = "wrong" }
+                StatCard("Tests", "${p.testsCompleted}", Modifier.weight(1f)) {}
             }
         }
 
+        // Needs Improvement (Weak Topics)
         if (p.weakTopics.isNotEmpty()) {
             item {
-                Text(
-                    text = "Needs Improvement",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                Text("Needs Improvement", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
             }
             items(p.weakTopics) { w ->
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                    color = Color(0xFFFEF3C7).copy(alpha = 0.85f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = w.topic.ifBlank { w.chapter },
+                                text = "${w.accuracy}% accuracy · ${w.wrongCount} missed",
+                                style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.titleSmall
+                                color = Color(0xFFE11D48)
                             )
                             Text(
-                                text = "${w.chapter} • ${w.accuracy}% (${w.wrongCount} wrong)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = w.topic.takeIf { it.isNotBlank() && it != "General" } ?: w.chapter,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color(0xFF0F172A)
                             )
+                            Text(w.chapter, style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
                         }
-                        FilledTonalButton(
-                            onClick = { onPracticeChapter(w.chapter) },
-                            shape = RoundedCornerShape(14.dp)
+                        Button(
+                            onClick = { onPracticeTopic(w.chapter, w.topic) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
+                            shape = RoundedCornerShape(12.dp)
                         ) {
                             Text("Practice")
                         }
@@ -1045,50 +1507,33 @@ private fun ProgressTab(
             }
         }
 
+        // Chapter-Wise Mastery
         item {
-            Text(
-                text = "Chapter Mastery",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.ExtraBold
-            )
+            Text("Chapter-Wise Mastery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
         }
-
         if (p.chapters.isEmpty()) {
             item {
-                Text(
-                    text = "Complete a few practice MCQs to see chapter mastery here.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Complete a few MCQs to see chapter mastery here.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             items(p.chapters) { ch ->
-                ElevatedCard(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                val barColor = when {
+                    ch.accuracy >= 75 -> Color(0xFF10B981)
+                    ch.accuracy >= 50 -> Color(0xFFF59E0B)
+                    else -> Color(0xFFF43F5E)
+                }
+                ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(ch.chapter, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    text = "${ch.correct} / ${ch.total} correct",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Text("${ch.correct} / ${ch.total} correct", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Text(
-                                text = "${ch.accuracy}%",
-                                fontWeight = FontWeight.ExtraBold,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Text("${ch.accuracy}%", fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium, color = barColor)
                         }
                         LinearProgressIndicator(
                             progress = { (ch.accuracy / 100f).coerceIn(0f, 1f) },
+                            color = barColor,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(8.dp)
@@ -1098,16 +1543,101 @@ private fun ProgressTab(
                 }
             }
         }
+
+        // Recent Test History
+        if (p.recentTests.isNotEmpty()) {
+            item {
+                Text("Recent Test History", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+            }
+            items(p.recentTests) { rt ->
+                ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(rt.title, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = listOf(rt.tagFilter, rt.completedAt).filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("${rt.correctCount}/${rt.totalQuestions}", fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.primary)
+                            Text("${rt.accuracy}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attempted Questions Review (Filterable: All / Right / Wrong)
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Attempted Questions Review", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = attemptFilter == "all", onClick = { attemptFilter = "all" }, label = { Text("All (${p.attempts.size})") })
+                    FilterChip(selected = attemptFilter == "right", onClick = { attemptFilter = "right" }, label = { Text("Right (${p.attempts.count { it.isCorrect }})") })
+                    FilterChip(selected = attemptFilter == "wrong", onClick = { attemptFilter = "wrong" }, label = { Text("Wrong (${p.attempts.count { !it.isCorrect }})") })
+                }
+            }
+        }
+
+        if (filteredAttempts.isEmpty()) {
+            item {
+                Text("No questions in this filter yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            items(filteredAttempts.take(40)) { a ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (a.isCorrect) Color(0xFFDCFCE7).copy(alpha = 0.45f) else Color(0xFFFFE4E6).copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, if (a.isCorrect) Color(0xFF10B981).copy(alpha = 0.35f) else Color(0xFFF43F5E).copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = listOf(a.chapter, a.unitTopic.takeIf { it != "General" } ?: "").filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (a.isCorrect) "✓ Right (${a.selectedOption})" else "✗ Picked ${a.selectedOption} · Ans ${a.correctOption}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (a.isCorrect) Color(0xFF047857) else Color(0xFFBE123C)
+                            )
+                        }
+                        Text(a.questionText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        if (!a.isCorrect && a.explanation.isNotBlank()) {
+                            Text(
+                                text = a.explanation,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = modifier) {
+private fun StatCard(label: String, value: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    ElevatedCard(onClick = onClick, shape = RoundedCornerShape(18.dp), modifier = modifier) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 14.dp, horizontal = 8.dp),
+                .padding(vertical = 12.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold)
@@ -1143,12 +1673,7 @@ private fun InlineAdminLoginTab(
             modifier = Modifier.size(64.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    Icons.Rounded.AdminPanelSettings,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(34.dp)
-                )
+                Icon(Icons.Rounded.AdminPanelSettings, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(34.dp))
             }
         }
         Spacer(Modifier.height(14.dp))

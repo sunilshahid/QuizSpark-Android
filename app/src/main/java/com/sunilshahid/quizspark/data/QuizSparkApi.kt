@@ -196,6 +196,7 @@ class QuizSparkApi(private val context: Context) {
     suspend fun getMeta(): MetaData {
         val res = requestJson("/mcqs/meta")
         return MetaData(
+            totalMcqs = res.optInt("total_mcqs", 0),
             books = parseNameList(res.optJSONArray("books")),
             units = parseNameList(res.optJSONArray("units")),
             chapters = parseNameList(res.optJSONArray("chapters")),
@@ -206,40 +207,67 @@ class QuizSparkApi(private val context: Context) {
         )
     }
 
+    suspend fun countMcqs(
+        book: String,
+        unit: String,
+        chapter: String,
+        topic: String,
+        tags: List<String>
+    ): Int {
+        val qs = buildString {
+            append("book=${Uri.encode(book)}")
+            append("&unit=${Uri.encode(unit)}")
+            append("&chapter=${Uri.encode(chapter)}")
+            append("&unit_topic=${Uri.encode(topic)}")
+            if (tags.isNotEmpty()) append("&tags=${Uri.encode(tags.joinToString(","))}")
+        }
+        val res = requestJson("/mcqs/count?$qs")
+        return res.optInt("count", 0)
+    }
+
     suspend fun getPracticeMcqs(
         book: String,
         unit: String,
         chapter: String,
         topic: String,
-        tag: String,
-        limit: Int
+        tags: List<String>,
+        limit: String
     ): List<McqItem> {
         val qs = buildString {
-            append("limit=$limit")
+            append("limit=${Uri.encode(limit)}")
             if (book.isNotBlank() && book != "ALL") append("&book=${Uri.encode(book)}")
             if (unit.isNotBlank() && unit != "ALL") append("&unit=${Uri.encode(unit)}")
             if (chapter.isNotBlank() && chapter != "ALL") append("&chapter=${Uri.encode(chapter)}")
             if (topic.isNotBlank() && topic != "ALL") append("&unit_topic=${Uri.encode(topic)}")
-            if (tag.isNotBlank() && tag != "ALL") append("&tag=${Uri.encode(tag)}")
+            if (tags.isNotEmpty()) append("&tags=${Uri.encode(tags.joinToString(","))}")
         }
         val res = requestJson("/mcqs/practice?$qs")
         return parseMcqs(res.optJSONArray("mcqs"))
     }
 
-    suspend fun submitPracticeAnswer(mcqId: Int, selectedOption: String): Pair<Boolean, Int> {
+    suspend fun submitPracticeAnswer(mcqId: Int, selectedOption: String): PracticeAnswerResult {
         val res = requestJson(
             "/mcqs/practice/answer",
             "POST",
             JSONObject().put("mcq_id", mcqId).put("selected_option", selectedOption)
         )
-        return res.optBoolean("is_correct", false) to res.optInt("current_streak", 0)
+        return PracticeAnswerResult(
+            isCorrect = res.optBoolean("is_correct", false),
+            correctOption = res.optString("correct_option", ""),
+            explanation = res.optString("explanation", ""),
+            currentStreak = res.optInt("current_streak", 0),
+            bestStreak = res.optInt("best_streak", 0)
+        )
     }
 
-    suspend fun getPublishedTests(): List<PublishedTest> {
+    suspend fun getPublishedTestsInfo(): PublishedTestsResponse {
         val res = requestJson("/tests/published")
         val arr = res.optJSONArray("tests") ?: JSONArray()
-        return List(arr.length()) { i ->
+        val tests = List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
+            val attempt = o.optJSONObject("my_attempt")
+            val tagArr = o.optJSONArray("tags")
+            val tagList = if (tagArr != null) List(tagArr.length()) { idx -> tagArr.optString(idx) }.filter { it.isNotBlank() } else emptyList()
             PublishedTest(
                 id = o.getInt("id"),
                 title = o.optString("title"),
@@ -248,21 +276,30 @@ class QuizSparkApi(private val context: Context) {
                 unit = o.optString("unit", "ALL"),
                 chapter = o.optString("chapter", "ALL"),
                 unitTopic = o.optString("unit_topic", "ALL"),
+                tags = tagList,
                 questionCount = o.optInt("question_count", 0),
                 timeLimitMin = o.optInt("time_limit_min", 0),
                 isActive = o.optBoolean("is_active", true),
-                attempted = o.optBoolean("attempted", false),
-                score = o.optInt("score", 0),
-                total = o.optInt("total", 0),
+                attempted = attempt != null,
+                score = attempt?.optInt("correct_count", 0) ?: 0,
+                total = attempt?.optInt("total_questions", 0) ?: 0,
+                accuracy = attempt?.optInt("accuracy", 0) ?: 0
             )
         }
+        return PublishedTestsResponse(
+            tests = tests,
+            pendingCount = res.optInt("pending_count", tests.count { !it.attempted })
+        )
     }
+
+    suspend fun getPublishedTests(): List<PublishedTest> = getPublishedTestsInfo().tests
 
     suspend fun startPublishedTest(testId: Int): Triple<Int, Int, List<McqItem>> {
         val res = requestJson("/tests/published/$testId/start", "POST")
         val sessionId = res.getJSONObject("session").getInt("id")
-        val timeLimit = res.optJSONObject("test")?.optInt("time_limit_min", 0) ?: 0
-        val mcqs = parseMcqs(res.optJSONArray("mcqs"))
+        val pt = res.optJSONObject("published_test") ?: res.optJSONObject("test")
+        val timeLimit = pt?.optInt("time_limit_min", 0) ?: 0
+        val mcqs = parseMcqs(res.optJSONArray("questions") ?: res.optJSONArray("mcqs"))
         return Triple(sessionId, timeLimit, mcqs)
     }
 
@@ -271,35 +308,100 @@ class QuizSparkApi(private val context: Context) {
         unit: String,
         chapter: String,
         topic: String,
-        tag: String,
-        limit: Int
+        tags: List<String>,
+        countValue: Any
     ): Pair<Int, List<McqItem>> {
-        val body = JSONObject().put("limit", limit)
+        val body = JSONObject().put("count", countValue)
         if (book.isNotBlank() && book != "ALL") body.put("book", book)
         if (unit.isNotBlank() && unit != "ALL") body.put("unit", unit)
         if (chapter.isNotBlank() && chapter != "ALL") body.put("chapter", chapter)
         if (topic.isNotBlank() && topic != "ALL") body.put("unit_topic", topic)
-        if (tag.isNotBlank() && tag != "ALL") body.put("tag", tag)
-
+        if (tags.isNotEmpty()) {
+            val tArr = JSONArray()
+            tags.forEach { tArr.put(it) }
+            body.put("tags", tArr)
+        }
         val res = requestJson("/tests/start", "POST", body)
         val sessionId = res.getJSONObject("session").getInt("id")
-        val mcqs = parseMcqs(res.optJSONArray("mcqs"))
+        val mcqs = parseMcqs(res.optJSONArray("questions") ?: res.optJSONArray("mcqs"))
         return sessionId to mcqs
     }
 
-    suspend fun submitTest(sessionId: Int, answers: Map<Int, String>): Pair<Int, Int> {
+    suspend fun submitTest(
+        sessionId: Int,
+        answers: Map<Int, String>,
+        elapsedSec: Int,
+        title: String = ""
+    ): SessionResult {
         val arr = JSONArray()
         answers.forEach { (mcqId, opt) ->
             arr.put(JSONObject().put("mcq_id", mcqId).put("selected_option", opt))
         }
         val res = requestJson("/tests/$sessionId/submit", "POST", JSONObject().put("answers", arr))
-        val s = res.optJSONObject("summary") ?: JSONObject()
-        return s.optInt("correct_count", 0) to s.optInt("total_questions", answers.size)
+
+        val chapArr = res.optJSONArray("chapter_breakdown") ?: JSONArray()
+        val chapters = List(chapArr.length()) { i ->
+            val c = chapArr.getJSONObject(i)
+            ChapterBreakdownItem(
+                chapter = c.optString("chapter", "General"),
+                total = c.optInt("total", 0),
+                right = c.optInt("right", 0),
+                accuracy = c.optInt("accuracy", 0)
+            )
+        }
+
+        val revArr = res.optJSONArray("review") ?: JSONArray()
+        val review = List(revArr.length()) { i ->
+            val r = revArr.getJSONObject(i)
+            val tagArr = r.optJSONArray("tags")
+            val tags = if (tagArr != null) List(tagArr.length()) { idx -> tagArr.optString(idx) }.filter { it.isNotBlank() } else emptyList()
+            val mcq = McqItem(
+                id = r.optInt("id", i),
+                book = r.optString("book", ""),
+                unit = r.optString("unit", ""),
+                chapter = r.optString("chapter", ""),
+                unitTopic = r.optString("unit_topic", ""),
+                questionText = r.optString("question_text", ""),
+                optionA = r.optString("option_a", ""),
+                optionB = r.optString("option_b", ""),
+                optionC = r.optString("option_c", ""),
+                optionD = r.optString("option_d", ""),
+                correctOption = r.optString("correct_option", ""),
+                explanation = r.optString("explanation", ""),
+                tags = tags
+            )
+            SessionReviewItem(
+                mcq = mcq,
+                selectedOption = r.optString("selected_option", ""),
+                isCorrect = r.optBoolean("is_correct", false),
+                correctOption = r.optString("correct_option", ""),
+                explanation = r.optString("explanation", "")
+            )
+        }
+
+        val totalQ = res.optInt("total_questions", answers.size)
+        val correctC = res.optInt("correct_count", 0)
+        val wrongC = res.optInt("wrong_count", (totalQ - correctC).coerceAtLeast(0))
+        val acc = res.optInt("accuracy", if (totalQ > 0) (correctC * 100) / totalQ else 0)
+
+        return SessionResult(
+            mode = "test",
+            title = title,
+            totalQuestions = totalQ,
+            correctCount = correctC,
+            wrongCount = wrongC,
+            accuracy = acc,
+            bestStreakInSession = res.optInt("max_streak_in_test", 0),
+            timeTakenSec = elapsedSec,
+            chapterBreakdown = chapters,
+            review = review
+        )
     }
 
     suspend fun getLearnerProgress(): ProgressData {
         val res = requestJson("/learners/progress")
         val ov = res.optJSONObject("summary") ?: res.optJSONObject("overview") ?: JSONObject()
+
         val chArr = res.optJSONArray("chapters") ?: JSONArray()
         val chapters = List(chArr.length()) { i ->
             val c = chArr.getJSONObject(i)
@@ -312,6 +414,7 @@ class QuizSparkApi(private val context: Context) {
                 accuracy = c.optInt("accuracy", if (attempted > 0) (right * 100) / attempted else 0)
             )
         }
+
         val weakArr = res.optJSONArray("needs_improvement") ?: JSONArray()
         val weakTopics = List(weakArr.length()) { i ->
             val w = weakArr.getJSONObject(i)
@@ -323,6 +426,39 @@ class QuizSparkApi(private val context: Context) {
                 accuracy = w.optInt("accuracy", 0)
             )
         }
+
+        val rtArr = res.optJSONArray("recent_tests") ?: JSONArray()
+        val recentTests = List(rtArr.length()) { i ->
+            val t = rtArr.getJSONObject(i)
+            val title = t.optString("published_test_title", "")
+                .ifBlank { t.optString("chapter_filter", "") }
+                .ifBlank { "All Chapters (Full Book)" }
+            RecentTestItem(
+                id = t.optInt("id", i),
+                title = title,
+                tagFilter = t.optString("tag_filter", ""),
+                correctCount = t.optInt("correct_count", 0),
+                totalQuestions = t.optInt("total_questions", 0),
+                accuracy = t.optInt("accuracy", 0),
+                completedAt = t.optString("completed_at", "").take(10)
+            )
+        }
+
+        val attArr = res.optJSONArray("attempts") ?: JSONArray()
+        val attempts = List(attArr.length()) { i ->
+            val a = attArr.getJSONObject(i)
+            AttemptHistoryItem(
+                attemptId = a.optInt("attempt_id", i),
+                chapter = a.optString("chapter", "General"),
+                unitTopic = a.optString("unit_topic", ""),
+                questionText = a.optString("question_text", ""),
+                selectedOption = a.optString("selected_option", ""),
+                correctOption = a.optString("correct_option", ""),
+                isCorrect = a.optBoolean("is_correct", false),
+                explanation = a.optString("explanation", "")
+            )
+        }
+
         val totalAttempted = ov.optInt("total_attempted", ov.optInt("total_answered", 0))
         val totalRight = ov.optInt("total_right", ov.optInt("total_correct", 0))
         val totalWrong = ov.optInt("total_wrong", ov.optInt("wrong_count", (totalAttempted - totalRight).coerceAtLeast(0)))
@@ -333,9 +469,11 @@ class QuizSparkApi(private val context: Context) {
             accuracy = ov.optInt("accuracy", if (totalAttempted > 0) (totalRight * 100) / totalAttempted else 0),
             currentStreak = ov.optInt("current_streak", 0),
             bestStreak = ov.optInt("best_streak", 0),
-            testsCompleted = ov.optInt("tests_completed", 0),
+            testsCompleted = ov.optInt("tests_completed", recentTests.size),
             chapters = chapters,
-            weakTopics = weakTopics
+            weakTopics = weakTopics,
+            recentTests = recentTests,
+            attempts = attempts
         )
     }
 
