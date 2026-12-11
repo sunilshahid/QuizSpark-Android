@@ -5,6 +5,8 @@ plugins {
     id("com.google.gms.google-services")
 }
 
+val ciBuildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+
 android {
     namespace = "com.sunilshahid.quizspark"
     compileSdk = 36
@@ -13,8 +15,8 @@ android {
         applicationId = "com.sunilshahid.quizspark"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciBuildNumber
+        versionName = "1.0.$ciBuildNumber"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
