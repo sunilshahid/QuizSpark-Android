@@ -1,7 +1,13 @@
 package com.sunilshahid.quizspark.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -49,8 +55,11 @@ fun StreakCelebrationBanner(
 ) {
     if (streak == null || !isStreakMilestone(streak)) return
 
+    val burstProgress = remember(streak) { Animatable(0f) }
     LaunchedEffect(streak) {
-        delay(4200)
+        burstProgress.snapTo(0f)
+        burstProgress.animateTo(1f, animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing))
+        delay(3000)
         onDismiss()
     }
 
@@ -67,10 +76,41 @@ fun StreakCelebrationBanner(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(50))
-            .background(Brush.horizontalGradient(colors))
-            .padding(1.5.dp)
     ) {
+        if (burstProgress.value < 1f) {
+            val confettiColors = listOf(
+                Color(0xFFF59E0B), Color(0xFF10B981), Color(0xFF6366F1),
+                Color(0xFFEC4899), Color(0xFF06B6D4), Color(0xFFF43F5E)
+            )
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+            ) {
+                val p = burstProgress.value
+                val alpha = (1f - p).coerceIn(0f, 1f)
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val count = if (streak >= 10) 24 else 14
+                for (i in 0 until count) {
+                    val angle = (i.toFloat() / count) * 2f * Math.PI.toFloat()
+                    val dist = (size.width * 0.45f) * p
+                    val x = cx + cos(angle) * dist
+                    val y = cy + sin(angle) * (size.height * 0.9f * p) + (18f * p * p)
+                    drawCircle(
+                        color = confettiColors[i % confettiColors.size].copy(alpha = alpha),
+                        radius = (6f * (1f - p * 0.5f)).coerceAtLeast(2f),
+                        center = Offset(x, y)
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(50))
+                .background(Brush.horizontalGradient(colors))
+                .padding(1.5.dp)
+        ) {
         Surface(
             shape = RoundedCornerShape(50),
             color = MaterialTheme.colorScheme.surface,
@@ -125,6 +165,7 @@ fun StreakCelebrationBanner(
                     Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
                 }
             }
+        }
         }
     }
 }
@@ -536,7 +577,7 @@ fun ScorecardScreen(
                 item {
                     ElevatedCard(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Chapter Strength Breakdown", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("Strength Breakdown", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             results.chapterBreakdown.forEach { ch ->
                                 val barColor = when {
                                     ch.accuracy >= 75 -> Color(0xFF10B981)

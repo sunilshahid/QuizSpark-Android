@@ -314,7 +314,7 @@ fun StudentShell(
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Text(
-                                        text = "🔥 $streak",
+                                        text = "🔥 $sessionRunStreak",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFFC2410C),
@@ -384,11 +384,12 @@ fun StudentShell(
                                         if (res.isCorrect) {
                                             sessionRunStreak += 1
                                             if (sessionRunStreak > maxSessionStreak) maxSessionStreak = sessionRunStreak
-                                            if (isStreakMilestone(res.currentStreak)) {
-                                                celebrationStreak = res.currentStreak
+                                            if (isStreakMilestone(sessionRunStreak)) {
+                                                celebrationStreak = sessionRunStreak
                                             }
                                         } else {
                                             sessionRunStreak = 0
+                                            celebrationStreak = null
                                         }
                                     }
                                 submitting = false
@@ -1102,13 +1103,18 @@ private fun FiltersStepScreen(
 
         ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    CompactFilterField("Book", book, listOf("ALL") + meta.books, onBook, Modifier.weight(1f))
-                    CompactFilterField("Unit", unit, listOf("ALL") + meta.units, onUnit, Modifier.weight(1f))
+                val activeFilters = buildList {
+                    if (meta.books.isNotEmpty()) add(FilterSpec("Book", book, listOf("ALL") + meta.books, onBook))
+                    if (meta.units.isNotEmpty()) add(FilterSpec("Unit", unit, listOf("ALL") + meta.units, onUnit))
+                    if (meta.chapters.isNotEmpty()) add(FilterSpec("Chapter", chapter, listOf("ALL") + meta.chapters, onChapter))
+                    if (meta.topics.isNotEmpty()) add(FilterSpec("Topic", topic, listOf("ALL") + meta.topics, onTopic))
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    CompactFilterField("Chapter", chapter, listOf("ALL") + meta.chapters, onChapter, Modifier.weight(1f))
-                    CompactFilterField("Topic", topic, listOf("ALL") + meta.topics, onTopic, Modifier.weight(1f))
+                activeFilters.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        pair.forEach { spec ->
+                            CompactFilterField(spec.label, spec.selected, spec.options, spec.onSelect, Modifier.weight(1f))
+                        }
+                    }
                 }
 
                 Text("Tags", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
@@ -1501,7 +1507,7 @@ private fun ProgressTab(
 
         // Chapter-Wise Mastery
         item {
-            Text("Chapter-Wise Mastery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+            Text("Unit / Chapter Mastery", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
         }
         if (p.chapters.isEmpty()) {
             item {
@@ -1766,3 +1772,10 @@ private fun InlineAdminLoginTab(
         }
     }
 }
+
+private data class FilterSpec(
+    val label: String,
+    val selected: String,
+    val options: List<String>,
+    val onSelect: (String) -> Unit
+)
