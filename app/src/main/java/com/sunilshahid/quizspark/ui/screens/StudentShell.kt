@@ -37,7 +37,7 @@ import com.sunilshahid.quizspark.ui.components.isStreakMilestone
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class MainTab { STUDY, PROGRESS, ADMIN }
+private enum class MainTab { STUDY, SPARKLY, PROGRESS, ADMIN }
 private enum class StudyStage { MODE, ASSIGNED, FILTERS, COUNT, SESSION, RESULTS }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -555,13 +555,19 @@ fun StudentShell(
                 NavigationBarItem(
                     selected = tab == MainTab.STUDY,
                     onClick = { tab = MainTab.STUDY },
-                    icon = { Icon(Icons.Rounded.MenuBook, null) },
+                    icon = { Icon(Icons.Rounded.AutoAwesome, null) },
                     label = { Text("Study") }
+                )
+                NavigationBarItem(
+                    selected = tab == MainTab.SPARKLY,
+                    onClick = { tab = MainTab.SPARKLY },
+                    icon = { Icon(Icons.Rounded.SmartToy, null) },
+                    label = { Text("Sparkly") }
                 )
                 NavigationBarItem(
                     selected = tab == MainTab.PROGRESS,
                     onClick = { tab = MainTab.PROGRESS },
-                    icon = { Icon(Icons.Rounded.Insights, null) },
+                    icon = { Icon(Icons.Rounded.BarChart, null) },
                     label = { Text("Progress") }
                 )
                 NavigationBarItem(
@@ -569,7 +575,7 @@ fun StudentShell(
                     onClick = {
                         if (admin != null) onOpenAdmin() else tab = MainTab.ADMIN
                     },
-                    icon = { Icon(Icons.Rounded.AdminPanelSettings, null) },
+                    icon = { Icon(Icons.Rounded.Shield, null) },
                     label = { Text("Admin") }
                 )
             }
@@ -654,9 +660,9 @@ fun StudentShell(
                     StudyStage.FILTERS -> FiltersStepScreen(
                         mode = studyMode,
                         meta = meta,
-                        book = book, onBook = { book = it },
-                        unit = unit, onUnit = { unit = it },
-                        chapter = chapter, onChapter = { chapter = it },
+                        book = book, onBook = { book = it; unit = "ALL"; chapter = "ALL"; topic = "ALL" },
+                        unit = unit, onUnit = { unit = it; chapter = "ALL"; topic = "ALL" },
+                        chapter = chapter, onChapter = { chapter = it; topic = "ALL" },
                         topic = topic, onTopic = { topic = it },
                         selectedTags = selectedTags,
                         onToggleTag = { t ->
@@ -726,6 +732,11 @@ fun StudentShell(
 
                     else -> Unit
                 }
+
+                MainTab.SPARKLY -> SparklyScreen(
+                    api = api,
+                    learner = learner
+                )
 
                 MainTab.PROGRESS -> ProgressTab(
                     api = api,
@@ -873,41 +884,46 @@ private fun ModeOptionCard(
         shape = RoundedCornerShape(24.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Surface(
-                color = accent.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.size(52.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(26.dp))
-                }
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
-                    if (badge != null) {
-                        Surface(color = Color(0xFFE11D48), shape = RoundedCornerShape(50)) {
-                            Text(
-                                text = badge,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+                Surface(
+                    color = accent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                     }
                 }
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(cta, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = accent)
-                    Spacer(Modifier.width(4.dp))
-                    Icon(Icons.Rounded.ArrowForward, null, tint = accent, modifier = Modifier.size(16.dp))
+                if (badge != null) {
+                    Surface(color = Color(0xFFE11D48), shape = RoundedCornerShape(50)) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(cta, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = accent)
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Rounded.ArrowForward, null, tint = accent, modifier = Modifier.size(16.dp))
             }
         }
     }
@@ -1101,39 +1117,67 @@ private fun FiltersStepScreen(
             }
         }
 
+        val cascading = remember(meta, book, unit, chapter) {
+            if (meta.combinations.isEmpty()) {
+                QuadrupleFilters(meta.books, meta.units, meta.chapters, meta.topics)
+            } else {
+                val combos = meta.combinations.filter { it.count > 0 }
+                val byBook = if (book == "ALL") combos else combos.filter { it.book == book }
+                val byUnit = if (unit == "ALL") byBook else byBook.filter { it.unit == unit }
+                val byChapter = if (chapter == "ALL") byUnit else byUnit.filter { it.chapter == chapter }
+                QuadrupleFilters(
+                    books = combos.map { it.book.trim() }.filter { it.isNotEmpty() }.distinct().sorted(),
+                    units = byBook.map { it.unit.trim() }.filter { it.isNotEmpty() }.distinct().sorted(),
+                    chapters = byUnit.map { it.chapter.trim() }.filter { it.isNotEmpty() }.distinct().sorted(),
+                    topics = byChapter.map { it.unitTopic.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+                )
+            }
+        }
+
         ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val activeFilters = buildList {
-                    if (meta.books.isNotEmpty()) add(FilterSpec("Book", book, listOf("ALL") + meta.books, onBook))
-                    if (meta.units.isNotEmpty()) add(FilterSpec("Unit", unit, listOf("ALL") + meta.units, onUnit))
-                    if (meta.chapters.isNotEmpty()) add(FilterSpec("Chapter", chapter, listOf("ALL") + meta.chapters, onChapter))
-                    if (meta.topics.isNotEmpty()) add(FilterSpec("Topic", topic, listOf("ALL") + meta.topics, onTopic))
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (cascading.books.isNotEmpty()) {
+                    FullWidthFilterDropdown("BOOK", "All Books", book, listOf("ALL") + cascading.books, onBook)
                 }
-                activeFilters.chunked(2).forEach { pair ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        pair.forEach { spec ->
-                            CompactFilterField(spec.label, spec.selected, spec.options, spec.onSelect, Modifier.weight(1f))
-                        }
-                    }
+                if (cascading.units.isNotEmpty()) {
+                    FullWidthFilterDropdown("UNIT", "All Units", unit, listOf("ALL") + cascading.units, onUnit)
+                }
+                if (cascading.chapters.isNotEmpty()) {
+                    FullWidthFilterDropdown("CHAPTER", "All Chapters", chapter, listOf("ALL") + cascading.chapters, onChapter)
+                }
+                if (cascading.topics.isNotEmpty()) {
+                    FullWidthFilterDropdown("TOPIC", "All Topics", topic, listOf("ALL") + cascading.topics, onTopic)
                 }
 
-                Text("Tags", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    FilterChip(
-                        selected = selectedTags.isEmpty(),
-                        onClick = onClearTags,
-                        label = { Text("All Tags", maxLines = 1) }
-                    )
-                    meta.tags.forEach { t ->
-                        FilterChip(
-                            selected = selectedTags.contains(t),
-                            onClick = { onToggleTag(t) },
-                            label = { Text(t, maxLines = 1) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.LocalOffer, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = "TAGS (SELECT ONE OR MULTIPLE)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilterChip(
+                            selected = selectedTags.isEmpty(),
+                            onClick = onClearTags,
+                            shape = RoundedCornerShape(50),
+                            label = { Text("All Tags", maxLines = 1, fontWeight = FontWeight.SemiBold) }
+                        )
+                        meta.tags.forEach { t ->
+                            FilterChip(
+                                selected = selectedTags.contains(t),
+                                onClick = { onToggleTag(t) },
+                                shape = RoundedCornerShape(50),
+                                label = { Text(t, maxLines = 1, fontWeight = FontWeight.SemiBold) }
+                            )
+                        }
                     }
                 }
             }
@@ -1779,3 +1823,63 @@ private data class FilterSpec(
     val options: List<String>,
     val onSelect: (String) -> Unit
 )
+
+private data class QuadrupleFilters(
+    val books: List<String>,
+    val units: List<String>,
+    val chapters: List<String>,
+    val topics: List<String>
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FullWidthFilterDropdown(
+    uppercaseLabel: String,
+    allLabel: String,
+    selected: String,
+    options: List<String>,
+    onSelect: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val displayText = if (selected == "ALL") allLabel else selected
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = uppercaseLabel,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        ExposedDropdownMenuBox(
+            expanded = expanded,
+            onExpandedChange = { expanded = !expanded },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedTextField(
+                value = displayText,
+                onValueChange = {},
+                readOnly = true,
+                singleLine = true,
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                    .fillMaxWidth()
+            )
+            ExposedDropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                options.forEach { opt ->
+                    DropdownMenuItem(
+                        text = { Text(if (opt == "ALL") allLabel else opt) },
+                        onClick = {
+                            onSelect(opt)
+                            expanded = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+}

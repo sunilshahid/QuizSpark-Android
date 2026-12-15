@@ -195,6 +195,17 @@ class QuizSparkApi(private val context: Context) {
 
     suspend fun getMeta(): MetaData {
         val res = requestJson("/mcqs/meta")
+        val combosArr = res.optJSONArray("combinations") ?: JSONArray()
+        val combos = List(combosArr.length()) { i ->
+            val o = combosArr.getJSONObject(i)
+            FilterCombo(
+                book = o.optString("book", ""),
+                unit = o.optString("unit", ""),
+                chapter = o.optString("chapter", ""),
+                unitTopic = o.optString("unit_topic", ""),
+                count = o.optInt("count", 0)
+            )
+        }
         return MetaData(
             totalMcqs = res.optInt("total_mcqs", 0),
             books = parseNameList(res.optJSONArray("books")),
@@ -203,7 +214,8 @@ class QuizSparkApi(private val context: Context) {
             topics = parseNameList(res.optJSONArray("topics")),
             tags = parseNameList(res.optJSONArray("tags")).ifEmpty {
                 listOf("Past Paper", "General", "Book Question")
-            }
+            },
+            combinations = combos
         )
     }
 
@@ -660,6 +672,387 @@ class QuizSparkApi(private val context: Context) {
         requestJson("/tests/admin/published/$id", "DELETE")
     }
 
+    // --- Sparkly Student AI ---
+
+    private fun parseSparklyStatus(res: JSONObject): SparklyStatus {
+        val sugArr = res.optJSONArray("suggestions") ?: JSONArray()
+        val suggestions = List(sugArr.length()) { i -> sugArr.optString(i) }.filter { it.isNotBlank() }
+        return SparklyStatus(
+            configured = res.optBoolean("configured", true),
+            globalEnabled = res.optBoolean("global_enabled", res.optBoolean("enabled", true)),
+            status = res.optString("status", "none"),
+            requestNote = res.optString("request_note", ""),
+            dailyLimit = res.optInt("daily_limit", 20),
+            usedToday = res.optInt("used_today", 0),
+            remainingToday = res.optInt("remaining_today", 20),
+            modelId = res.optString("model_id", ""),
+            suggestions = suggestions
+        )
+    }
+
+    suspend fun getSparklyStatus(): SparklyStatus {
+        val res = requestJson("/sparkly/status")
+        return parseSparklyStatus(res)
+    }
+
+    suspend fun requestSparklyAccess(note: String): SparklyStatus {
+        val res = requestJson("/sparkly/request", "POST", JSONObject().put("note", note))
+        return parseSparklyStatus(res)
+    }
+
+    suspend fun getSparklyChats(): List<SparklyChatSummary> {
+        val res = requestJson("/sparkly/chats")
+        val arr = res.optJSONArray("chats") ?: JSONArray()
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            SparklyChatSummary(
+                id = o.optInt("id", 0),
+                title = o.optString("title", "Sparkly Chat"),
+                updatedAt = o.optString("updated_at", "")
+            )
+        }
+    }
+
+    suspend fun getSparklyChat(chatId: Int): Pair<SparklyChatSummary, List<SparklyMessage>> {
+        val res = requestJson("/sparkly/chats/$chatId")
+        val c = res.optJSONObject("chat") ?: JSONObject()
+        val summary = SparklyChatSummary(
+            id = c.optInt("id", chatId),
+            title = c.optString("title", "Sparkly Chat"),
+            updatedAt = c.optString("updated_at", "")
+        )
+        val arr = res.optJSONArray("messages") ?: JSONArray()
+        val msgs = List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            val attArr = o.optJSONArray("attachments") ?: JSONArray()
+            val atts = List(attArr.length()) { j ->
+                val a = attArr.getJSONObject(j)
+                SparklyAttachment(
+                    id = a.optInt("id", 0),
+                    fileName = a.optString("file_name", "Image"),
+                    mimeType = a.optString("mime_type", "image/jpeg")
+                )
+            }
+            SparklyMessage(
+                id = o.optInt("id", 0),
+                role = o.optString("role", "assistant"),
+                text = o.optString("content", o.optString("text", "")),
+                attachments = atts
+            )
+        }
+        return summary to msgs
+    }
+
+    suspend fun deleteSparklyChat(chatId: Int) {
+        requestJson("/sparkly/chats/$chatId", "DELETE")
+    }
+
+    suspend fun sendSparklyStream(
+        chatId: Int?,
+        prompt: String,
+        imageUris: List<Uri>,
+        onChunk: (String) -> Unit
+    ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("prompt", prompt)
+        if (chatId != null && chatId > 0) {
+            multipart.addFormDataPart("chat_id", chatId.toString())
+        }
+        imageUris.take(5).forEachIndexed { idx, uri ->
+            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+            val name = queryFileName(uri) ?: "image_${idx + 1}.jpg"
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes != null) {
+                multipart.addFormDataPart("files", name, bytes.toRequestBody(mime.toMediaType()))
+            }
+        }
+        val req = Request.Builder()
+            .url("$BASE_URL/sparkly/chat/stream")
+            .addHeader("x-learner-token", getLearnerToken())
+            .post(multipart.build())
+            .build()
+
+        var outChatId = chatId ?: 0
+        val full = StringBuilder()
+        client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val raw = res.body?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                throw IllegalStateException(msg?.ifBlank { null } ?: "Sparkly request failed (${res.code})")
+            }
+            val reader = res.body?.charStream()?.buffered() ?: return@use
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val l = line!!.trim()
+                if (!l.startsWith("data:")) continue
+                val payloadStr = l.removePrefix("data:").trim()
+                if (payloadStr.isEmpty() || payloadStr == "[DONE]") continue
+                val ev = runCatching { JSONObject(payloadStr) }.getOrNull() ?: continue
+                when (ev.optString("type")) {
+                    "meta" -> {
+                        val cid = ev.optInt("chat_id", 0)
+                        if (cid > 0) outChatId = cid
+                    }
+                    "delta" -> {
+                        val piece = ev.optString("text", "")
+                        if (piece.isNotEmpty()) {
+                            full.append(piece)
+                            withContext(Dispatchers.Main) { onChunk(piece) }
+                        }
+                    }
+                    "done" -> {
+                        val cid = ev.optInt("chat_id", 0)
+                        if (cid > 0) outChatId = cid
+                    }
+                    "error" -> {
+                        throw IllegalStateException(ev.optString("error", "Sparkly error"))
+                    }
+                }
+            }
+        }
+        outChatId to full.toString()
+    }
+
+    // --- Admin Badge Counts & Sparkly Portal ---
+
+    suspend fun getAdminBadgeCounts(): AdminBadgeCounts {
+        val res = requestJson("/sparkly/admin/badge-counts")
+        return AdminBadgeCounts(
+            pendingSupportRequests = res.optInt("pending_support_requests", 0),
+            pendingSparklyRequests = res.optInt("pending_sparkly_requests", 0)
+        )
+    }
+
+    suspend fun getSparklyAdminOverview(): SparklyAdminOverview {
+        val res = requestJson("/sparkly/admin/overview")
+        val sObj = res.optJSONObject("settings") ?: JSONObject()
+        val settings = SparklyAdminSettings(
+            enabled = sObj.optBoolean("enabled", true),
+            dailyLimit = sObj.optInt("daily_limit", 20),
+            modelId = sObj.optString("model_id", "")
+        )
+        val mArr = res.optJSONArray("models") ?: JSONArray()
+        val models = List(mArr.length()) { i ->
+            val o = mArr.getJSONObject(i)
+            AiModelItem(
+                id = o.optInt("id", i + 1),
+                modelId = o.optString("model_id", ""),
+                displayName = o.optString("display_name", o.optString("model_id", "")),
+                isDefault = o.optBoolean("is_default", false)
+            )
+        }
+        val lArr = res.optJSONArray("learners") ?: JSONArray()
+        val learners = List(lArr.length()) { i ->
+            val o = lArr.getJSONObject(i)
+            SparklyAdminLearner(
+                id = o.optInt("id", 0),
+                name = o.optString("name", "Student"),
+                username = o.optString("username", ""),
+                sparklyStatus = o.optString("sparkly_status", "none"),
+                requestNote = o.optString("sparkly_request_note", ""),
+                dailyLimitOverride = if (o.isNull("sparkly_daily_limit")) null else o.optInt("sparkly_daily_limit"),
+                messagesToday = o.optInt("messages_today", 0),
+                totalMessages = o.optInt("total_messages", 0)
+            )
+        }
+        return SparklyAdminOverview(
+            configured = res.optBoolean("configured", true),
+            settings = settings,
+            models = models,
+            learners = learners
+        )
+    }
+
+    suspend fun updateSparklyAdminSettings(enabled: Boolean, dailyLimit: Int, modelId: String): SparklyAdminSettings {
+        val res = requestJson(
+            "/sparkly/admin/settings",
+            "PATCH",
+            JSONObject()
+                .put("enabled", enabled)
+                .put("daily_limit", dailyLimit)
+                .put("model_id", modelId)
+        )
+        val sObj = res.optJSONObject("settings") ?: JSONObject()
+        return SparklyAdminSettings(
+            enabled = sObj.optBoolean("enabled", enabled),
+            dailyLimit = sObj.optInt("daily_limit", dailyLimit),
+            modelId = sObj.optString("model_id", modelId)
+        )
+    }
+
+    suspend fun updateSparklyLearnerAccess(learnerId: Int, status: String, dailyLimitOverride: Int? = null) {
+        val body = JSONObject().put("status", status)
+        if (dailyLimitOverride != null) body.put("daily_limit", dailyLimitOverride)
+        requestJson("/sparkly/admin/learners/$learnerId", "PATCH", body)
+    }
+
+    // --- Bookly LM (Admin) ---
+
+    suspend fun getBooklyStatus(): Pair<Boolean, List<AiModelItem>> {
+        val res = requestJson("/bookly/status")
+        val arr = res.optJSONArray("models") ?: JSONArray()
+        val models = List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            AiModelItem(
+                id = o.optInt("id", i + 1),
+                modelId = o.optString("model_id", ""),
+                displayName = o.optString("display_name", o.optString("model_id", "")),
+                isDefault = o.optBoolean("is_default", false)
+            )
+        }
+        return res.optBoolean("configured", true) to models
+    }
+
+    suspend fun getBooklyNotebooks(): List<BooklyNotebook> {
+        val res = requestJson("/bookly/notebooks")
+        val arr = res.optJSONArray("notebooks") ?: JSONArray()
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            BooklyNotebook(
+                id = o.optInt("id", 0),
+                title = o.optString("title", "Untitled Notebook"),
+                sourceCount = o.optInt("source_count", 0),
+                messageCount = o.optInt("message_count", 0)
+            )
+        }
+    }
+
+    suspend fun createBooklyNotebook(title: String): BooklyNotebook {
+        val res = requestJson("/bookly/notebooks", "POST", JSONObject().put("title", title))
+        val o = res.optJSONObject("notebook") ?: JSONObject()
+        return BooklyNotebook(
+            id = o.optInt("id", 0),
+            title = o.optString("title", title),
+            sourceCount = 0,
+            messageCount = 0
+        )
+    }
+
+    suspend fun deleteBooklyNotebook(id: Int) {
+        requestJson("/bookly/notebooks/$id", "DELETE")
+    }
+
+    suspend fun getBooklyNotebookDetail(id: Int): Pair<List<BooklySource>, List<BooklyMessage>> {
+        val res = requestJson("/bookly/notebooks/$id")
+        val sArr = res.optJSONArray("sources") ?: JSONArray()
+        val sources = List(sArr.length()) { i ->
+            val o = sArr.getJSONObject(i)
+            val pArr = o.optJSONArray("parts") ?: JSONArray()
+            val parts = List(pArr.length()) { j ->
+                val p = pArr.getJSONObject(j)
+                BooklyPart(
+                    id = p.optInt("id", 0),
+                    partIndex = p.optInt("part_index", j + 1),
+                    partLabel = p.optString("part_label", "Part ${j + 1}"),
+                    startPage = p.optInt("start_page", 0),
+                    endPage = p.optInt("end_page", 0),
+                    fileSize = p.optLong("file_size", 0L),
+                    status = p.optString("status", "ready"),
+                    errorMessage = p.optString("error_message", ""),
+                    canSplit = p.optBoolean("can_split", false)
+                )
+            }
+            BooklySource(
+                id = o.optInt("id", 0),
+                displayName = o.optString("display_name", "Source"),
+                fileSize = o.optLong("file_size", 0L),
+                status = o.optString("status", "ready"),
+                errorMessage = o.optString("error_message", ""),
+                parts = parts
+            )
+        }
+        val mArr = res.optJSONArray("messages") ?: JSONArray()
+        val messages = List(mArr.length()) { i ->
+            val o = mArr.getJSONObject(i)
+            BooklyMessage(
+                id = o.optInt("id", 0),
+                role = o.optString("role", "assistant"),
+                text = o.optString("content", o.optString("text", "")),
+                model = o.optString("model_id", "")
+            )
+        }
+        return sources to messages
+    }
+
+    suspend fun uploadBooklySource(notebookId: Int, uri: Uri) = withContext(Dispatchers.IO) {
+        val mime = context.contentResolver.getType(uri) ?: "application/pdf"
+        val name = queryFileName(uri) ?: "document.pdf"
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("Could not read selected file")
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", name, bytes.toRequestBody(mime.toMediaType()))
+            .build()
+        val req = Request.Builder()
+            .url("$BASE_URL/bookly/notebooks/$notebookId/sources")
+            .addHeader("Authorization", "Bearer ${getAdminToken()}")
+            .post(multipart)
+            .build()
+        client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val raw = res.body?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                throw IllegalStateException(msg?.ifBlank { null } ?: "Source upload failed (${res.code})")
+            }
+        }
+    }
+
+    suspend fun deleteBooklySource(notebookId: Int, sourceId: Int) {
+        requestJson("/bookly/notebooks/$notebookId/sources/$sourceId", "DELETE")
+    }
+
+    suspend fun splitBooklyPart(notebookId: Int, sourceId: Int, partId: Int) {
+        requestJson("/bookly/notebooks/$notebookId/sources/$sourceId/parts/$partId/split", "POST")
+    }
+
+    suspend fun sendBooklyChatStream(
+        notebookId: Int,
+        prompt: String,
+        model: String,
+        selectedSourceIds: List<Int>,
+        selectedPartIds: List<Int>,
+        onChunk: (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("prompt", prompt)
+            .put("model_id", model)
+            .put("source_ids", JSONArray(selectedSourceIds))
+            .put("part_ids", JSONArray(selectedPartIds))
+        val req = Request.Builder()
+            .url("$BASE_URL/bookly/notebooks/$notebookId/chat/stream")
+            .addHeader("Authorization", "Bearer ${getAdminToken()}")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+
+        val full = StringBuilder()
+        client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val raw = res.body?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                throw IllegalStateException(msg?.ifBlank { null } ?: "Bookly chat failed (${res.code})")
+            }
+            val reader = res.body?.charStream()?.buffered() ?: return@use
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val l = line!!.trim()
+                if (!l.startsWith("data:")) continue
+                val payloadStr = l.removePrefix("data:").trim()
+                if (payloadStr.isEmpty() || payloadStr == "[DONE]") continue
+                val ev = runCatching { JSONObject(payloadStr) }.getOrNull() ?: continue
+                when (ev.optString("type")) {
+                    "delta" -> {
+                        val piece = ev.optString("text", "")
+                        if (piece.isNotEmpty()) {
+                            full.append(piece)
+                            withContext(Dispatchers.Main) { onChunk(piece) }
+                        }
+                    }
+                    "error" -> throw IllegalStateException(ev.optString("error", "Bookly chat error"))
+                }
+            }
+        }
+        full.toString()
+    }
+
     private fun queryFileName(uri: Uri): String? {
         return context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -696,7 +1089,9 @@ class QuizSparkApi(private val context: Context) {
         canCreateTests = o.optBoolean("can_create_tests", false),
         canViewTestResults = o.optBoolean("can_view_test_results", false),
         canViewData = o.optBoolean("can_view_data", false),
-        canCreateAdmin = o.optBoolean("can_create_admin", false)
+        canCreateAdmin = o.optBoolean("can_create_admin", false),
+        canUseAi = o.optBoolean("can_use_ai", false),
+        canUseBooklyLm = o.optBoolean("can_use_bookly_lm", false)
     )
 
     private fun parseMcqs(arr: JSONArray?): List<McqItem> {
